@@ -10,3 +10,7 @@ dist/
 *.spec
 venv/
 __pycache__/
+
+target/
+assets/ffmpeg.zip
+

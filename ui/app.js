@@ -15,7 +15,17 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
-const AUTO_KBPS = { "1080": 6000, "720": 3000, "480": 1200, src: 6000 };
+const AUTO_KBPS = { "2160": 15000, "1440": 9000, "1080": 6000, "900": 4500, "720": 3000,
+  "540": 1800, "480": 1200, "360": 700, src: 6000 };
+
+function encoderShort(name) {
+  if (!name) return "";
+  if (name.indexOf("amf") >= 0) return "AMF";
+  if (name.indexOf("nvenc") >= 0) return "NVENC";
+  if (name.indexOf("qsv") >= 0) return "QSV";
+  if (name.indexOf("libx264") >= 0) return "CPU";
+  return name;
+}
 
 function fmtSize(bytes) {
   if (!bytes) return "0 MB";
@@ -81,6 +91,8 @@ function renderFiles() {
     const hdrTag = item.hdr ? '<span class="tag tag--warn">HDR</span>' : "";
     const audioTag = item.has_audio ? "" : '<span class="tag tag--warn">无音轨</span>';
     const badge = jobBadge(item);
+    const job = (state.jobs || [])[index];
+    const enc = job && job.encoder ? encoderShort(job.encoder) : "";
 
     li.innerHTML = `
       <span class="fileitem__index">${index + 1}</span>
@@ -88,6 +100,7 @@ function renderFiles() {
         <div class="fileitem__name" title="${item.path}">${item.name}${hdrTag}${audioTag}</div>
         <div class="fileitem__meta">${meta}</div>
       </div>
+      <span class="fileitem__enc${job && job.fallback ? " fileitem__enc--warn" : ""}" data-enc="${index}">${job && job.fallback ? "CPU 回退" : enc}</span>
       <span class="fileitem__pct" data-pct="${index}">${badge}</span>
       <button class="icon-btn" type="button" aria-label="移除 ${item.name}" data-remove="${index}">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
@@ -109,7 +122,6 @@ function renderFiles() {
 }
 
 function refreshBadges() {
-  if (!state.running) return;
   document.querySelectorAll("[data-pct]").forEach((el) => {
     const idx = Number(el.dataset.pct);
     const job = (state.jobs || [])[idx];
@@ -119,6 +131,17 @@ function refreshBadges() {
     else if (job.state === "failed") el.textContent = "失败";
     else if (job.state === "stopped") el.textContent = "已停止";
     else el.textContent = Math.round(job.percent) + "%";
+  });
+  document.querySelectorAll("[data-enc]").forEach((el) => {
+    const idx = Number(el.dataset.enc);
+    const job = (state.jobs || [])[idx];
+    if (!job) return;
+    if (job.fallback) {
+      el.textContent = "CPU 回退";
+      el.classList.add("fileitem__enc--warn");
+    } else if (job.encoder) {
+      el.textContent = encoderShort(job.encoder);
+    }
   });
 }
 
@@ -249,6 +272,7 @@ $("btnStart").addEventListener("click", async () => {
   setBanner("");
   state.logs = [];
   state.jobs = [];
+  state.fallbackWarned = false;
   $("logText").textContent = "";
   $("statusText").className = "status";
   $("statusText").textContent = "准备中…";
@@ -312,6 +336,10 @@ async function tick() {
   if (Array.isArray(st.jobs)) {
     state.jobs = st.jobs;
     refreshBadges();
+    if (!state.fallbackWarned && st.jobs.some((j) => j.fallback)) {
+      state.fallbackWarned = true;
+      setBanner("GPU 编码失败，已回退 CPU（详见运行日志）");
+    }
   }
 
   if (st.running) {

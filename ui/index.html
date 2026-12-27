@@ -4,7 +4,6 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>视频转码器</title>
-<link rel="icon" href="icon.ico" />
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -21,7 +20,7 @@
       </span>
       <div class="appbar__text">
         <h1>视频转码器</h1>
-        <p>4K / HDR 转电视可播 MP4 · v2.1.0</p>
+        <p>4K / HDR 转电视可播 MP4 · v3.0.0</p>
       </div>
     </div>
     <div class="appbar__actions">
@@ -74,11 +73,16 @@
       <div class="field">
         <span class="field__label">分辨率</span>
         <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="resolution">
+          <button type="button" role="radio" aria-checked="false" data-value="2160">4K</button>
+          <button type="button" role="radio" aria-checked="false" data-value="1440">1440p</button>
           <button type="button" role="radio" aria-checked="true" data-value="1080">
             1080p<span class="chip-tag">推荐</span>
           </button>
+          <button type="button" role="radio" aria-checked="false" data-value="900">900p</button>
           <button type="button" role="radio" aria-checked="false" data-value="720">720p</button>
+          <button type="button" role="radio" aria-checked="false" data-value="540">540p</button>
           <button type="button" role="radio" aria-checked="false" data-value="480">480p</button>
+          <button type="button" role="radio" aria-checked="false" data-value="360">360p</button>
           <button type="button" role="radio" aria-checked="false" data-value="src">原分辨率</button>
         </div>
       </div>
@@ -89,15 +93,21 @@
           <button type="button" role="radio" aria-checked="true" data-value="auto">
             自动<span class="chip-tag">画质优先</span>
           </button>
+          <button type="button" role="radio" aria-checked="false" data-value="20000">20 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="12000">12 Mbps</button>
           <button type="button" role="radio" aria-checked="false" data-value="8000">8 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="6000">6 Mbps</button>
           <button type="button" role="radio" aria-checked="false" data-value="5000">
             5 Mbps<span class="chip-tag">推荐</span>
           </button>
-          <button type="button" role="radio" aria-checked="false" data-value="2500">2.5 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="4000">4 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="3000">3 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="2000">2 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="1000">1 Mbps</button>
           <button type="button" role="radio" aria-checked="false" data-value="custom">自定义</button>
         </div>
         <div class="custom" id="customBitrate" hidden>
-          <input id="customMbps" type="number" min="0.5" max="40" step="0.5" value="5" inputmode="decimal" />
+          <input id="customMbps" type="number" min="0.3" max="40" step="0.5" value="5" inputmode="decimal" />
           <span>Mbps</span>
         </div>
       </div>
@@ -108,6 +118,8 @@
           <button type="button" role="radio" aria-checked="true" data-value="src">
             保持原样<span class="chip-tag">推荐</span>
           </button>
+          <button type="button" role="radio" aria-checked="false" data-value="60">60 fps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="50">50 fps</button>
           <button type="button" role="radio" aria-checked="false" data-value="30">30 fps</button>
           <button type="button" role="radio" aria-checked="false" data-value="25">25 fps</button>
           <button type="button" role="radio" aria-checked="false" data-value="24">24 fps</button>

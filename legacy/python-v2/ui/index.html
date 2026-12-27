@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>视频转码器</title>
+<link rel="icon" href="icon.ico" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app">
+
+  <header class="appbar">
+    <div class="appbar__lead">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+          <rect x="2.75" y="4.75" width="18.5" height="14.5" rx="3.5" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M10.2 9.1l5 2.9-5 2.9V9.1z" fill="currentColor"/>
+          <path d="M6.6 16.6h4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <div class="appbar__text">
+        <h1>视频转码器</h1>
+        <p>4K / HDR 转电视可播 MP4 · v2.1.0</p>
+      </div>
+    </div>
+    <div class="appbar__actions">
+      <button id="btnAddFolder" class="btn-text" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+          <path d="M3.25 7.6a2.6 2.6 0 012.6-2.6h3.1l1.9 2h7.3a2.6 2.6 0 012.6 2.6v7.1a2.6 2.6 0 01-2.6 2.6h-12.3a2.6 2.6 0 01-2.6-2.6V7.6z"
+                stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        </svg>
+        文件夹
+      </button>
+      <button id="btnAddFiles" class="btn-filled" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+          <path d="M12 5.5v13M5.5 12h13" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+        </svg>
+        添加文件
+      </button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden>
+    <span id="bannerText"></span>
+  </div>
+
+  <main class="content">
+
+    <section class="card" aria-labelledby="sec-files">
+      <div class="card__head">
+        <h2 id="sec-files">文件</h2>
+        <span class="card__meta" id="fileSummary">未添加</span>
+      </div>
+
+      <div id="emptyState" class="empty">
+        <svg viewBox="0 0 24 24" width="34" height="34" fill="none" aria-hidden="true">
+          <rect x="2.75" y="5.25" width="18.5" height="13.5" rx="3.25" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M7.4 10.4h9.2M7.4 13.9h5.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <p>还没有选择文件</p>
+        <span>支持 mp4 / mkv / avi / mov / ts / wmv / rmvb 等格式</span>
+      </div>
+
+      <ul id="fileList" class="filelist" aria-live="polite"></ul>
+    </section>
+
+    <section class="card" aria-labelledby="sec-res">
+      <div class="card__head">
+        <h2 id="sec-res">输出规格</h2>
+        <span class="card__meta">电视只认 H.264 8bit + AAC 立体声</span>
+      </div>
+
+      <div class="field">
+        <span class="field__label">分辨率</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="resolution">
+          <button type="button" role="radio" aria-checked="true" data-value="1080">
+            1080p<span class="chip-tag">推荐</span>
+          </button>
+          <button type="button" role="radio" aria-checked="false" data-value="720">720p</button>
+          <button type="button" role="radio" aria-checked="false" data-value="480">480p</button>
+          <button type="button" role="radio" aria-checked="false" data-value="src">原分辨率</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field__label">码率</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="bitrate">
+          <button type="button" role="radio" aria-checked="true" data-value="auto">
+            自动<span class="chip-tag">画质优先</span>
+          </button>
+          <button type="button" role="radio" aria-checked="false" data-value="8000">8 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="5000">
+            5 Mbps<span class="chip-tag">推荐</span>
+          </button>
+          <button type="button" role="radio" aria-checked="false" data-value="2500">2.5 Mbps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="custom">自定义</button>
+        </div>
+        <div class="custom" id="customBitrate" hidden>
+          <input id="customMbps" type="number" min="0.5" max="40" step="0.5" value="5" inputmode="decimal" />
+          <span>Mbps</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field__label">帧率</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="fps">
+          <button type="button" role="radio" aria-checked="true" data-value="src">
+            保持原样<span class="chip-tag">推荐</span>
+          </button>
+          <button type="button" role="radio" aria-checked="false" data-value="30">30 fps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="25">25 fps</button>
+          <button type="button" role="radio" aria-checked="false" data-value="24">24 fps</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field__label">编码加速</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="accel" id="accelGroup">
+          <button type="button" role="radio" aria-checked="true" data-value="cpu">
+            CPU<span class="chip-tag">体积最准</span>
+          </button>
+          <button type="button" role="radio" aria-checked="false" data-value="gpu" id="btnAccelGpu">
+            GPU 硬件编码<span class="chip-tag">快 2–5 倍</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field__label">同时转码</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="parallel">
+          <button type="button" role="radio" aria-checked="false" data-value="1">1</button>
+          <button type="button" role="radio" aria-checked="true" data-value="2">2<span class="chip-tag">推荐</span></button>
+          <button type="button" role="radio" aria-checked="false" data-value="3">3</button>
+          <button type="button" role="radio" aria-checked="false" data-value="4">4</button>
+        </div>
+      </div>
+
+      <p class="hint-inline" id="accelHint">正在检测硬件编码器…</p>
+    </section>
+
+    <section class="card" aria-labelledby="sec-out">
+      <div class="card__head">
+        <h2 id="sec-out">输出位置</h2>
+        <span class="card__meta">留空则与源文件同目录</span>
+      </div>
+      <div class="path-row">
+        <input id="outdir" type="text" placeholder="与源文件同目录" spellcheck="false" />
+        <button id="btnPickOut" class="btn-outlined" type="button">选择文件夹</button>
+        <button id="btnOpenOut" class="icon-btn" type="button" title="打开文件夹" aria-label="打开文件夹">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <path d="M3.4 8.1a2.6 2.6 0 012.6-2.6h2.9l1.7 1.9h6.9a2.6 2.6 0 012.6 2.6v1.1H3.4V8.1z"
+                  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            <path d="M3.4 11.1h17.1l-1.5 7.1a2 2 0 01-2 1.6H6.9a2 2 0 01-2-1.6l-1.5-7.1z"
+                  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </section>
+
+    <section class="card" id="progressCard" aria-labelledby="sec-progress">
+      <div class="card__head">
+        <h2 id="sec-progress">进度</h2>
+        <span class="card__meta" id="progressPct">待开始</span>
+      </div>
+      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="progress__bar" id="progressBar"></div>
+      </div>
+      <p class="status" id="statusText" aria-live="polite">选择文件后点击「开始转码」</p>
+      <details class="logbox" id="logBox">
+        <summary>运行日志</summary>
+        <pre id="logText"></pre>
+      </details>
+    </section>
+
+  </main>
+
+  <footer class="actionbar">
+    <div class="estimate">
+      <strong id="estSize">—</strong>
+      <span id="estHint">等待选择文件</span>
+    </div>
+    <div class="actionbar__buttons">
+      <button id="btnCancel" class="btn-text" type="button" hidden>停止</button>
+      <button id="btnStart" class="btn-filled btn-filled--lg" type="button" disabled>开始转码</button>
+    </div>
+  </footer>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>

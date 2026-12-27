@@ -468,3 +468,19 @@ button { font: inherit; color: inherit; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* ---------- v3.0：每文件实际编码器徽标 ---------- */
+.fileitem__enc {
+  flex: 0 0 auto;
+  min-width: 46px;
+  text-align: right;
+  font-size: 11px;
+  letter-spacing: 0.2px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.fileitem__enc--warn {
+  color: var(--error);
+  font-weight: 500;
+}
