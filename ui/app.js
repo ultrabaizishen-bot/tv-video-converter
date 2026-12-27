@@ -4,10 +4,13 @@ const state = {
   bitrate: "auto",
   customMbps: 5,
   fps: "src",
+  accel: "cpu",
+  parallel: 2,
   outdir: "",
   running: false,
   logs: [],
   timer: null,
+  envAccel: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -35,6 +38,17 @@ function setBanner(text) {
   }
   $("bannerText").textContent = text;
   banner.hidden = false;
+}
+
+function jobBadge(item) {
+  if (!state.running) return "";
+  const job = (state.jobs || [])[state.files.indexOf(item)];
+  if (!job) return "";
+  if (job.state === "queued") return "排队";
+  if (job.state === "done") return "完成";
+  if (job.state === "failed") return "失败";
+  if (job.state === "stopped") return "已停止";
+  return Math.round(job.percent) + "%";
 }
 
 /* ---------- 文件列表 ---------- */
@@ -66,6 +80,7 @@ function renderFiles() {
 
     const hdrTag = item.hdr ? '<span class="tag tag--warn">HDR</span>' : "";
     const audioTag = item.has_audio ? "" : '<span class="tag tag--warn">无音轨</span>';
+    const badge = jobBadge(item);
 
     li.innerHTML = `
       <span class="fileitem__index">${index + 1}</span>
@@ -73,9 +88,10 @@ function renderFiles() {
         <div class="fileitem__name" title="${item.path}">${item.name}${hdrTag}${audioTag}</div>
         <div class="fileitem__meta">${meta}</div>
       </div>
+      <span class="fileitem__pct" data-pct="${index}">${badge}</span>
       <button class="icon-btn" type="button" aria-label="移除 ${item.name}" data-remove="${index}">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
-          <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
         </svg>
       </button>`;
     list.appendChild(li);
@@ -83,12 +99,27 @@ function renderFiles() {
 
   list.querySelectorAll("[data-remove]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.running) return;
       state.files.splice(Number(btn.dataset.remove), 1);
       renderFiles();
     });
   });
 
   updateEstimate();
+}
+
+function refreshBadges() {
+  if (!state.running) return;
+  document.querySelectorAll("[data-pct]").forEach((el) => {
+    const idx = Number(el.dataset.pct);
+    const job = (state.jobs || [])[idx];
+    if (!job) return;
+    if (job.state === "queued") el.textContent = "排队";
+    else if (job.state === "done") el.textContent = "完成";
+    else if (job.state === "failed") el.textContent = "失败";
+    else if (job.state === "stopped") el.textContent = "已停止";
+    else el.textContent = Math.round(job.percent) + "%";
+  });
 }
 
 /* ---------- 预计体积 ---------- */
@@ -113,7 +144,8 @@ function updateEstimate() {
   const totalSec = state.files.reduce((sum, f) => sum + (f.duration || 0), 0);
   const bytes = ((currentKbps() + 160) * 1000 * totalSec) / 8;
   estSize.textContent = "约 " + fmtSize(bytes);
-  estHint.textContent = `${state.files.length} 个文件 · 合计 ${fmtDuration(totalSec)} · ${currentKbps()} kbps`;
+  const accelNote = state.accel === "gpu" ? " · GPU（体积±30%）" : "";
+  estHint.textContent = `${state.files.length} 个文件 · 合计 ${fmtDuration(totalSec)} · ${currentKbps()} kbps · 并发 ${state.parallel}${accelNote}`;
   btn.disabled = state.running;
 }
 
@@ -121,7 +153,7 @@ function updateEstimate() {
 document.querySelectorAll(".segmented").forEach((group) => {
   group.addEventListener("click", (event) => {
     const btn = event.target.closest("button[role=radio]");
-    if (!btn || state.running) return;
+    if (!btn || state.running || btn.disabled) return;
     group.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", "false"));
     btn.setAttribute("aria-checked", "true");
 
@@ -133,6 +165,10 @@ document.querySelectorAll(".segmented").forEach((group) => {
       $("customBitrate").hidden = value !== "custom";
     }
     if (key === "fps") state.fps = value;
+    if (key === "accel") state.accel = value;
+    if (key === "parallel") state.parallel = Number(value);
+    localStorage.setItem("accel", state.accel);
+    localStorage.setItem("parallel", String(state.parallel));
     updateEstimate();
   });
 });
@@ -212,6 +248,7 @@ $("btnStart").addEventListener("click", async () => {
 
   setBanner("");
   state.logs = [];
+  state.jobs = [];
   $("logText").textContent = "";
   $("statusText").className = "status";
   $("statusText").textContent = "准备中…";
@@ -222,6 +259,8 @@ $("btnStart").addEventListener("click", async () => {
     bitrate: state.bitrate,
     customMbps: state.customMbps,
     fps: state.fps,
+    accel: state.accel,
+    parallel: state.parallel,
     outdir: $("outdir").value.trim(),
   };
 
@@ -233,6 +272,7 @@ $("btnStart").addEventListener("click", async () => {
     return;
   }
   setRunning(true);
+  renderFiles();
   poll();
 });
 
@@ -248,6 +288,12 @@ function setRunning(running) {
   $("btnAddFiles").disabled = running;
   $("btnAddFolder").disabled = running;
   $("btnPickOut").disabled = running;
+  document.querySelectorAll(".segmented").forEach((g) => {
+    const btn = g.querySelector("button[role=radio]");
+    if (running) g.setAttribute("aria-disabled", "true");
+    else g.removeAttribute("aria-disabled");
+    if (btn) btn.setAttribute("aria-disabled", running ? "true" : "false");
+  });
 }
 
 /* ---------- 进度轮询 ---------- */
@@ -263,8 +309,13 @@ async function tick() {
   $("progressBar").style.width = pct + "%";
   $("progressPct").textContent = st.running ? pct.toFixed(0) + "%" : (st.total ? "完成" : "待开始");
 
+  if (Array.isArray(st.jobs)) {
+    state.jobs = st.jobs;
+    refreshBadges();
+  }
+
   if (st.running) {
-    $("statusText").textContent = `${st.status}（${st.index + 1}/${st.total}） ${pct.toFixed(0)}%`;
+    $("statusText").textContent = `${st.status} · 已完成 ${st.index}/${st.total} · ${pct.toFixed(0)}%`;
   } else if (st.status) {
     const failed = (st.logs || []).filter((l) => l.startsWith("失败")).length;
     $("statusText").textContent = st.status + (failed ? ` · ${failed} 个失败` : "");
@@ -282,22 +333,53 @@ async function tick() {
     state.timer = null;
     setRunning(false);
     $("progressBar").style.width = "100%";
+    renderFiles();
   }
 }
 
 /* ---------- 启动 ---------- */
 window.addEventListener("pywebviewready", async () => {
-  const saved = localStorage.getItem("outdir");
-  if (saved) {
-    state.outdir = saved;
-    $("outdir").value = saved;
+  const savedOut = localStorage.getItem("outdir");
+  if (savedOut) {
+    state.outdir = savedOut;
+    $("outdir").value = savedOut;
   }
+  const savedAccel = localStorage.getItem("accel");
+  const savedParallel = localStorage.getItem("parallel");
+  if (savedAccel === "gpu") state.accel = "gpu";
+  if (savedParallel) state.parallel = Number(savedParallel) || 2;
+
+  const accelBtn = document.querySelector('#accelGroup [data-value="' + state.accel + '"]');
+  if (accelBtn) {
+    document.querySelectorAll("#accelGroup button").forEach((b) => b.setAttribute("aria-checked", "false"));
+    accelBtn.setAttribute("aria-checked", "true");
+  }
+  const parallelBtn = document.querySelector('[data-group="parallel"] [data-value="' + state.parallel + '"]');
+  if (parallelBtn) {
+    document.querySelectorAll('[data-group="parallel"] button').forEach((b) => b.setAttribute("aria-checked", "false"));
+    parallelBtn.setAttribute("aria-checked", "true");
+  }
+
   renderFiles();
 
   try {
     const env = await window.pywebview.api.env();
+    state.envAccel = env.accel || null;
     if (!env.ok) {
       setBanner("未找到 ffmpeg / ffprobe：请把它们放到本程序同目录，或加入系统 PATH 后重启。");
+    } else if (env.accel) {
+      if (env.accel.gpu) {
+        $("accelHint").textContent = `检测到 ${env.accel.label}，GPU 模式可加速；码率控制不如 CPU 精确（体积可能偏差 ±30%）。`;
+      } else {
+        $("accelHint").textContent = "未检测到可用的硬件编码器，GPU 挡位不可用。";
+        $("btnAccelGpu").disabled = true;
+        $("btnAccelGpu").setAttribute("aria-disabled", "true");
+        $("btnAccelGpu").setAttribute("aria-checked", "false");
+        state.accel = "cpu";
+        const cpuBtn = document.querySelector('#accelGroup [data-value="cpu"]');
+        if (cpuBtn) cpuBtn.setAttribute("aria-checked", "true");
+        updateEstimate();
+      }
     }
   } catch (err) {
     setBanner("初始化失败：" + err);

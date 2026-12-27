@@ -7,9 +7,10 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 APP_TITLE = "视频转码器"
+APP_VERSION = "2.1.0"
 
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".m4v",
              ".wmv", ".flv", ".rmvb", ".webm", ".mpg", ".mpeg", ".mts"}
@@ -20,6 +21,12 @@ RES_CHOICES = {
     "480": {"height": 480, "tag": "480p"},
     "src": {"height": 0, "tag": "原分辨率"},
 }
+
+GPU_ENCODERS = (
+    ("h264_nvenc", "NVIDIA NVENC"),
+    ("h264_qsv", "Intel QuickSync"),
+    ("h264_amf", "AMD AMF"),
+)
 
 
 def base_dir():
@@ -63,6 +70,43 @@ def run_capture(cmd, timeout=30):
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001
         return -1, "", str(exc)
+
+
+def _encoder_probe(ffmpeg, encoder):
+    """用 0.2 秒纯色画面实际试编一次，确认编码器在当前机器可用。"""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+           "-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.2",
+           "-c:v", encoder, "-f", "null", "-"]
+    code, _out, _err = run_capture(cmd, timeout=25)
+    return code == 0
+
+
+def detect_accel(ffmpeg):
+    """探测可用的硬件 H.264 编码器与 CPU 逻辑核心数。"""
+    info = {
+        "encoder": None,
+        "label": "",
+        "gpu": False,
+        "cpu_logical": os.cpu_count() or 4,
+        "available": {},
+    }
+    if not ffmpeg:
+        return info
+    code, out, _err = run_capture([ffmpeg, "-hide_banner", "-encoders"], timeout=20)
+    if code != 0 or not out:
+        return info
+    for name, label in GPU_ENCODERS:
+        if re.search(r"\b" + re.escape(name) + r"\b", out):
+            info["available"][name] = label
+    # ffmpeg 编入的编码器不代表本机可用（例如无 NVIDIA 显卡也会有 h264_nvenc），
+    # 因此按优先级实际试编一次，第一个成功的才作为默认 GPU 编码器。
+    for name, label in GPU_ENCODERS:
+        if name in info["available"] and _encoder_probe(ffmpeg, name):
+            info["encoder"] = name
+            info["label"] = label
+            info["gpu"] = True
+            break
+    return info
 
 
 def ffprobe_info(ffprobe, path):
@@ -116,8 +160,9 @@ class Engine:
     def __init__(self):
         self.ffmpeg = find_tool("ffmpeg")
         self.ffprobe = find_tool("ffprobe")
+        self.accel = detect_accel(self.ffmpeg)
         self.lock = threading.Lock()
-        self.proc = None
+        self.procs = {}
         self.thread = None
         self.state = {
             "running": False,
@@ -128,6 +173,8 @@ class Engine:
             "status": "",
             "logs": [],
             "outputs": [],
+            "jobs": [],
+            "parallel": 1,
         }
 
     # ---------- 基础 ----------
@@ -142,13 +189,15 @@ class Engine:
             "ffprobe": self.ffprobe or "",
             "version": version,
             "ok": bool(self.ffmpeg and self.ffprobe),
+            "accel": self.accel,
+            "appVersion": APP_VERSION,
         }
 
     def log(self, message):
         with self.lock:
             self.state["logs"].append(message)
-            if len(self.state["logs"]) > 500:
-                self.state["logs"] = self.state["logs"][-500:]
+            if len(self.state["logs"]) > 800:
+                self.state["logs"] = self.state["logs"][-800:]
 
     # ---------- 分析 ----------
     def analyze(self, paths):
@@ -167,7 +216,33 @@ class Engine:
         return {"items": items, "errors": errors}
 
     # ---------- 参数 ----------
-    def build_command(self, info, opts, output_path):
+    def _gpu_codec_args(self, encoder, kbps, crf_like, level):
+        profile = ["-profile:v", "high", "-level", level, "-pix_fmt", "yuv420p"]
+        if encoder == "h264_nvenc":
+            if kbps:
+                base = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                        "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"]
+            else:
+                base = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                        "-cq", str(crf_like + 2), "-b:v", "0"]
+            return base + profile
+        if encoder == "h264_qsv":
+            if kbps:
+                base = ["-c:v", "h264_qsv", "-b:v", f"{kbps}k",
+                        "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"]
+            else:
+                base = ["-c:v", "h264_qsv", "-global_quality", str(crf_like)]
+            return base + profile
+        # h264_amf
+        if kbps:
+            base = ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cbr",
+                    "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"]
+        else:
+            base = ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp",
+                    "-qp_i", "22", "-qp_p", "24", "-qp_b", "26"]
+        return base + profile
+
+    def build_command(self, info, opts, output_path, accel=None, hwaccel=None):
         height = RES_CHOICES[opts["resolution"]]["height"]
         filters = []
 
@@ -189,25 +264,42 @@ class Engine:
         out_fps = info["fps"] if fps_choice == "src" else float(fps_choice)
         level = "4.2" if (out_h >= 1080 and out_fps > 31) else "4.0"
 
-        codec = ["-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-level", level,
-                 "-pix_fmt", "yuv420p"]
-
         bitrate = opts["bitrate"]
-        if bitrate == "auto":
-            crf = 21 if out_h >= 1080 else 23
-            codec += ["-crf", str(crf)]
-        else:
+        kbps = 0
+        if bitrate != "auto":
             if bitrate == "custom":
                 kbps = int(float(opts.get("customMbps") or 5) * 1000)
             else:
                 kbps = int(bitrate)
             kbps = max(300, kbps)
-            codec += ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.2)}k", "-bufsize", f"{kbps * 2}k"]
+        crf_like = 21 if out_h >= 1080 else 23
 
-        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-               "-i", info["path"],
-               "-map", "0:v:0", "-map", "0:a:0?",
-               "-vf", ",".join(filters)]
+        use_gpu = (accel or opts.get("accel") or "cpu") == "gpu" and self.accel["gpu"]
+        parallel = max(1, int(opts.get("parallel") or 1))
+        threads = 0
+        if not use_gpu and parallel > 1:
+            # 并发时给每个任务分配固定的 x264 线程数，避免多进程互相抢线程
+            threads = max(2, int(self.accel["cpu_logical"]) // parallel)
+        if use_gpu:
+            codec = self._gpu_codec_args(self.accel["encoder"], kbps, crf_like, level)
+        elif kbps:
+            codec = ["-c:v", "libx264", "-preset", "medium",
+                     "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.2)}k", "-bufsize", f"{kbps * 2}k",
+                     "-profile:v", "high", "-level", level, "-pix_fmt", "yuv420p"]
+        else:
+            codec = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf_like),
+                     "-profile:v", "high", "-level", level, "-pix_fmt", "yuv420p"]
+        if threads:
+            codec += ["-threads", str(threads)]
+
+        wants_hwaccel = bool(hwaccel)
+        # 实测（4K60 HEVC 10bit）：d3d11va 拷贝回内存的解码 29s，比软件解码 25.6s 还慢，
+        # 因此默认不做硬解；仅在显式传入 hwaccel=True 时启用。
+
+        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+        if wants_hwaccel:
+            cmd += ["-hwaccel", "d3d11va"]
+        cmd += ["-i", info["path"], "-map", "0:v:0", "-map", "0:a:0?", "-vf", ",".join(filters)]
         cmd += codec
         if fps_choice != "src":
             cmd += ["-r", str(fps_choice)]
@@ -246,12 +338,24 @@ class Engine:
         if not files:
             return {"ok": False, "error": "请先添加文件"}
 
+        try:
+            parallel = int(payload.get("parallel") or 2)
+        except (TypeError, ValueError):
+            parallel = 2
+        parallel = max(1, min(4, parallel))
+
+        accel = str(payload.get("accel") or "cpu")
+        if accel == "gpu" and not self.accel["gpu"]:
+            accel = "cpu"
+
         opts = {
             "resolution": payload.get("resolution") or "1080",
             "bitrate": str(payload.get("bitrate") or "auto"),
             "customMbps": payload.get("customMbps") or 5,
             "fps": str(payload.get("fps") or "src"),
             "outdir": payload.get("outdir") or "",
+            "accel": accel,
+            "parallel": parallel,
         }
         if opts["resolution"] not in RES_CHOICES:
             opts["resolution"] = "1080"
@@ -268,61 +372,129 @@ class Engine:
         if not infos:
             return {"ok": False, "error": "没有可转换的文件"}
 
+        jobs = [{"index": i, "name": info["name"], "percent": 0.0, "state": "queued"}
+                for i, info in enumerate(infos)]
+
         with self.lock:
             self.state.update({
                 "running": True, "cancel": False, "index": 0, "percent": 0.0,
                 "status": "准备中…", "logs": [], "outputs": [],
-                "total": len(infos),
+                "total": len(infos), "jobs": jobs, "parallel": parallel,
             })
+        self.procs = {}
 
         self.thread = threading.Thread(target=self._worker, args=(infos, opts), daemon=True)
         self.thread.start()
-        return {"ok": True, "total": len(infos)}
+        return {"ok": True, "total": len(infos), "parallel": parallel, "accel": accel}
+
+    def _refresh_progress(self):
+        with self.lock:
+            jobs = self.state["jobs"]
+            if not jobs:
+                return
+            total_pct = sum(float(j["percent"]) for j in jobs) / len(jobs)
+            self.state["percent"] = round(total_pct, 1)
+            self.state["index"] = sum(1 for j in jobs if j["state"] in ("done", "failed"))
 
     def _worker(self, infos, opts):
+        parallel = opts["parallel"]
         try:
-            for idx, info in enumerate(infos):
-                if self.state["cancel"]:
-                    self.log("已停止")
-                    break
-                with self.lock:
-                    self.state["index"] = idx
-                    self.state["percent"] = 0.0
-                    self.state["status"] = f"正在转换 {info['name']}"
-
-                target = self.target_path(info, opts)
-                try:
-                    cmd = self.build_command(info, opts, target)
-                except Exception as exc:  # noqa: BLE001
-                    self.log(f"失败：{info['name']} · 参数构建出错 {exc}")
-                    continue
-                self.log(f"开始：{info['name']} → {os.path.basename(target)}")
-
-                if not self._run_ffmpeg(cmd, info["duration"]):
-                    if self.state["cancel"]:
-                        break
-                    self.log(f"失败：{info['name']}")
-                    continue
-
-                try:
-                    out_info = ffprobe_info(self.ffprobe, target)
-                    self.log(
-                        "完成：{}  {}×{}  {}  {:.1f}fps  {:.1f}MB".format(
-                            os.path.basename(target), out_info["width"], out_info["height"],
-                            out_info["vcodec"], out_info["fps"], out_info["size"] / 1048576)
-                    )
-                    with self.lock:
-                        self.state["outputs"].append(out_info)
-                except Exception as exc:  # noqa: BLE001
-                    self.log(f"输出校验失败：{exc}")
+            with ThreadPoolExecutor(max_workers=parallel) as pool:
+                futures = [pool.submit(self._convert_one, i, infos[i], opts) for i in range(len(infos))]
+                for fut in as_completed(futures):
+                    exc = fut.exception()
+                    if exc:
+                        self.log(f"任务异常：{exc}")
         finally:
             with self.lock:
+                jobs = self.state["jobs"]
+                failed = sum(1 for j in jobs if j["state"] == "failed")
+                stopped = sum(1 for j in jobs if j["state"] == "stopped")
                 self.state["running"] = False
-                self.state["percent"] = 100.0 if not self.state["cancel"] else self.state["percent"]
-                self.state["status"] = "已停止" if self.state["cancel"] else "全部完成"
-            self.proc = None
+                if self.state["cancel"]:
+                    self.state["status"] = "已停止"
+                elif failed:
+                    self.state["status"] = f"完成（{failed} 个失败）"
+                else:
+                    self.state["status"] = "全部完成"
+                self.state["index"] = sum(1 for j in jobs if j["state"] in ("done", "failed", "stopped"))
+                if not self.state["cancel"]:
+                    self.state["percent"] = 100.0 if not failed else self.state["percent"]
+            self.procs = {}
 
-    def _run_ffmpeg(self, cmd, duration):
+    def _convert_one(self, index, info, opts):
+        if self.state["cancel"]:
+            with self.lock:
+                self.state["jobs"][index]["state"] = "stopped"
+            return
+
+        with self.lock:
+            job = self.state["jobs"][index]
+            job["state"] = "running"
+            job["percent"] = 0.0
+            self.state["status"] = f"正在转换 {job['name']}"
+
+        target = self.target_path(info, opts)
+        use_gpu = opts.get("accel") == "gpu" and self.accel["gpu"]
+
+        candidates = []
+        try:
+            candidates.append(self.build_command(info, opts, target))
+            if use_gpu:
+                candidates.append(self.build_command(info, opts, target, accel="cpu"))
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"失败：{info['name']} · 参数构建出错 {exc}")
+            with self.lock:
+                self.state["jobs"][index]["state"] = "failed"
+            self._refresh_progress()
+            return
+
+        if use_gpu:
+            self.log(f"编码器：{self.accel['label']}（GPU，体积可能偏差 ±30%）")
+        else:
+            self.log(f"编码器：libx264（CPU）")
+        self.log(f"开始：{info['name']} → {os.path.basename(target)}")
+
+        ok = False
+        for attempt, cmd in enumerate(candidates):
+            if self.state["cancel"]:
+                break
+            if attempt > 0:
+                self.log(f"重试：{info['name']} 换用备用参数（第 {attempt + 1} 种）")
+            if self._run_ffmpeg(cmd, info["duration"], index):
+                ok = True
+                break
+
+        if not ok:
+            with self.lock:
+                j = self.state["jobs"][index]
+                j["state"] = "stopped" if self.state["cancel"] else "failed"
+                if not self.state["cancel"]:
+                    j["percent"] = 100.0
+            if not self.state["cancel"]:
+                self.log(f"失败：{info['name']}")
+            self._refresh_progress()
+            return
+
+        try:
+            out_info = ffprobe_info(self.ffprobe, target)
+            self.log(
+                "完成：{}  {}×{}  {}  {:.1f}fps  {:.1f}MB".format(
+                    os.path.basename(target), out_info["width"], out_info["height"],
+                    out_info["vcodec"], out_info["fps"], out_info["size"] / 1048576)
+            )
+            with self.lock:
+                self.state["outputs"].append(out_info)
+                self.state["jobs"][index]["percent"] = 100.0
+                self.state["jobs"][index]["state"] = "done"
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"输出校验失败：{exc}")
+            with self.lock:
+                self.state["jobs"][index]["state"] = "done"
+                self.state["jobs"][index]["percent"] = 100.0
+        self._refresh_progress()
+
+    def _run_ffmpeg(self, cmd, duration, index):
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -333,7 +505,7 @@ class Engine:
             self.log(f"无法启动 ffmpeg：{exc}")
             return False
 
-        self.proc = proc
+        self.procs[index] = proc
         last = 0.0
         for line in proc.stdout:
             if line.startswith("out_time=") and duration > 0:
@@ -345,11 +517,13 @@ class Engine:
                     if pct > last:
                         last = pct
                         with self.lock:
-                            self.state["percent"] = pct
+                            if index < len(self.state["jobs"]):
+                                self.state["jobs"][index]["percent"] = pct
+                        self._refresh_progress()
         err = proc.stderr.read()
         proc.wait()
         code = proc.returncode
-        self.proc = None
+        self.procs.pop(index, None)
         if code != 0 and not self.state["cancel"]:
             tail = [ln for ln in (err or "").strip().splitlines() if ln.strip()]
             if tail:
@@ -359,12 +533,13 @@ class Engine:
     def cancel(self):
         with self.lock:
             self.state["cancel"] = True
-        proc = self.proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
+            self.state["status"] = "正在停止…"
+        for proc in list(self.procs.values()):
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
         return {"ok": True}
 
     def get_state(self):
@@ -428,10 +603,21 @@ class Api:
         return False
 
 
+def _apply_window_icon(window):
+    try:
+        import clr  # noqa: F401
+        from System.Drawing import Icon  # type: ignore
+        ico = os.path.join(base_dir(), "ui", "icon.ico")
+        if os.path.isfile(ico):
+            window.native.Icon = Icon(ico)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     import webview
     api = Api()
-    webview.create_window(
+    window = webview.create_window(
         APP_TITLE,
         url=ui_path("index.html"),
         js_api=api,
@@ -441,14 +627,16 @@ def main():
         background_color="#ffffff",
         text_select=False,
     )
-    webview.start(debug=False)
+    webview.start(lambda: _apply_window_icon(window), debug=False)
 
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         report = {
+            "version": APP_VERSION,
             "env": ENGINE.env(),
-            "ui": {name: os.path.isfile(ui_path(name)) for name in ("index.html", "styles.css", "app.js")},
+            "ui": {name: os.path.isfile(ui_path(name))
+                   for name in ("index.html", "styles.css", "app.js", "icon.ico")},
         }
         try:
             import webview  # noqa: F401
