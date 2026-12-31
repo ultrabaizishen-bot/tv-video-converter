@@ -131,8 +131,14 @@ fn selftest() {
         }
     }
     let path = std::env::temp_dir().join("tvvideopro_selftest.json");
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap_or_default());
-    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    let _ = std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&report).unwrap_or_default(),
+    );
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
 }
 
 fn bench(args: &[String]) {
@@ -160,7 +166,11 @@ fn bench(args: &[String]) {
         }
     };
     let detected = ffmpeg::detect_accel(&tools.ffmpeg);
-    let app = engine::App::new(tools.ffmpeg.clone(), tools.ffprobe.clone(), detected.clone());
+    let app = engine::App::new(
+        tools.ffmpeg.clone(),
+        tools.ffprobe.clone(),
+        detected.clone(),
+    );
     println!("ffmpeg_source={} accel={}", tools.source, detected.label);
 
     let payload = json!({
@@ -201,7 +211,10 @@ fn bench(args: &[String]) {
         }
     }
     let out_path = std::env::temp_dir().join("tvvideopro_bench.log");
-    let _ = std::fs::write(out_path, serde_json::to_string_pretty(&st).unwrap_or_default());
+    let _ = std::fs::write(
+        out_path,
+        serde_json::to_string_pretty(&st).unwrap_or_default(),
+    );
 }
 
 fn main() {

@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::presets;
 
@@ -80,10 +80,22 @@ fn run_capture(exe: &Path, args: &[&str]) -> (i32, String, String) {
 pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
     let (code, out, err) = run_capture(
         ffprobe,
-        &["-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
+        &[
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            path,
+        ],
     );
     if code != 0 || out.trim().is_empty() {
-        return Err(format!("无法读取媒体信息：{} {}", file_name(path), err.trim()));
+        return Err(format!(
+            "无法读取媒体信息：{} {}",
+            file_name(path),
+            err.trim()
+        ));
     }
     let json: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
@@ -95,15 +107,27 @@ pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
     let fmt = &json["format"];
 
     let fps = parse_fps(video["avg_frame_rate"].as_str().unwrap_or("0/1"));
-    let transfer = video["color_transfer"].as_str().unwrap_or("").to_lowercase();
-    let primaries = video["color_primaries"].as_str().unwrap_or("").to_lowercase();
+    let transfer = video["color_transfer"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    let primaries = video["color_primaries"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
     let hdr = transfer == "smpte2084" || transfer == "arib-std-b67" || primaries == "bt2020";
 
     Ok(MediaInfo {
         path: path.to_string(),
         name: file_name(path),
-        size: fmt["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        duration: fmt["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        size: fmt["size"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        duration: fmt["duration"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
         width: video["width"].as_u64().unwrap_or(0) as u32,
         height: video["height"].as_u64().unwrap_or(0) as u32,
         fps,
@@ -114,17 +138,21 @@ pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
             .and_then(|a| a["codec_name"].as_str())
             .unwrap_or("")
             .to_string(),
-        channels: audio
-            .and_then(|a| a["channels"].as_u64())
-            .unwrap_or(0) as u32,
+        channels: audio.and_then(|a| a["channels"].as_u64()).unwrap_or(0) as u32,
         has_audio: audio.is_some(),
     })
 }
 
 fn parse_fps(rate: &str) -> f64 {
     let mut parts = rate.split('/');
-    let num = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    let den = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let num = parts
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let den = parts
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
     if den > 0.0 {
         (num / den * 1000.0).round() / 1000.0
     } else {
@@ -143,8 +171,18 @@ fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
     let (code, _out, _err) = run_capture(
         ffmpeg,
         &[
-            "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-            "-i", "color=c=black:s=256x144:d=0.2", "-c:v", encoder, "-f", "null", "-",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x144:d=0.2",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
         ],
     );
     code == 0
@@ -247,7 +285,9 @@ fn gpu_codec_args(encoder: &str, kbps: u32, crf_like: u32, level: &str) -> Vec<S
                 v.extend(["-bufsize"].map(String::from));
                 v.push(format!("{}k", kbps * 2));
             } else {
-                v.extend(["-rc", "cqp", "-qp_i", "22", "-qp_p", "24", "-qp_b", "26"].map(String::from));
+                v.extend(
+                    ["-rc", "cqp", "-qp_i", "22", "-qp_p", "24", "-qp_b", "26"].map(String::from),
+                );
             }
         }
     }
@@ -256,7 +296,12 @@ fn gpu_codec_args(encoder: &str, kbps: u32, crf_like: u32, level: &str) -> Vec<S
 }
 
 fn cpu_codec_args(kbps: u32, crf_like: u32, level: &str, threads: usize) -> Vec<String> {
-    let mut v: Vec<String> = vec!["-c:v".into(), "libx264".into(), "-preset".into(), "medium".into()];
+    let mut v: Vec<String> = vec![
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "medium".into(),
+    ];
     if kbps > 0 {
         v.push("-b:v".into());
         v.push(format!("{}k", kbps));
@@ -299,7 +344,11 @@ pub fn build_candidates(
     }
     filters.push("format=yuv420p".into());
 
-    let out_h = if target_h == 0 { info.height.min(1080) } else { target_h };
+    let out_h = if target_h == 0 {
+        info.height.min(1080)
+    } else {
+        target_h
+    };
     let out_fps = if opts.fps == "src" {
         info.fps
     } else {
@@ -318,10 +367,7 @@ pub fn build_candidates(
 
     let base = |codec: Vec<String>| -> Vec<String> {
         let mut cmd: Vec<String> = vec![ffmpeg.to_string_lossy().to_string()];
-        cmd.extend(
-            ["-hide_banner", "-nostdin", "-y", "-loglevel", "info"]
-                .map(String::from),
-        );
+        cmd.extend(["-hide_banner", "-nostdin", "-y", "-loglevel", "info"].map(String::from));
         cmd.push("-i".into());
         cmd.push(info.path.clone());
         cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(String::from));
@@ -333,8 +379,19 @@ pub fn build_candidates(
         }
         cmd.extend(
             [
-                "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
-                "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
             ]
             .map(String::from),
         );
@@ -352,7 +409,10 @@ pub fn build_candidates(
 
 pub fn target_path(info: &MediaInfo, opts: &Opts) -> PathBuf {
     let dir = if opts.outdir.trim().is_empty() {
-        Path::new(&info.path).parent().unwrap_or(Path::new(".")).to_path_buf()
+        Path::new(&info.path)
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
     } else {
         PathBuf::from(&opts.outdir)
     };
@@ -412,7 +472,9 @@ pub fn parse_encoder(stderr: &str) -> Option<String> {
     for line in stderr.lines() {
         let Some(pos) = line.find(MARK) else { continue };
         let rest = line[pos + MARK.len()..].trim_start();
-        let Some(inner) = rest.strip_prefix('(') else { continue };
+        let Some(inner) = rest.strip_prefix('(') else {
+            continue;
+        };
         let Some(end) = inner.find(')') else { continue };
         let name = inner[..end].trim();
         if !name.is_empty() {
@@ -440,5 +502,12 @@ pub fn last_error_line(stderr: &str) -> String {
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("frame=") && !l.starts_with("size="))
         .collect();
-    lines.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ")
+    lines
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" | ")
 }

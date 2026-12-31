@@ -5,10 +5,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::ffmpeg::{self, Accel, MediaInfo, Opts};
@@ -120,7 +120,7 @@ impl App {
             st.status = "正在停止…".into();
         }
         let mut procs = self.procs.lock().unwrap();
-        for (_, child) in procs.iter_mut() {
+        for child in procs.values_mut() {
             let _ = child.kill();
         }
     }
@@ -146,7 +146,7 @@ impl App {
     }
 }
 
-fn has_video_ext(path: &PathBuf) -> bool {
+fn has_video_ext(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "mp4", "mkv", "avi", "mov", "ts", "m2ts", "m4v", "wmv", "flv", "rmvb", "webm", "mpg",
         "mpeg", "mts",
@@ -191,7 +191,10 @@ pub fn start(app: &Shared, payload: &Value) -> Value {
     if opts.accel == "gpu" && !app.accel.gpu {
         opts.accel = "cpu".into();
     }
-    if !presets::RESOLUTIONS.iter().any(|r| r.key == opts.resolution) {
+    if !presets::RESOLUTIONS
+        .iter()
+        .any(|r| r.key == opts.resolution)
+    {
         opts.resolution = "1080".into();
     }
     if !opts.outdir.trim().is_empty() {
@@ -301,12 +304,18 @@ fn run_job(app: &Shared, idx: usize, info: &MediaInfo, opts: &Opts) {
     let candidates = ffmpeg::build_candidates(&app.ffmpeg, info, opts, &app.accel, &target);
     let want_gpu = opts.accel == "gpu" && app.accel.gpu;
     if want_gpu {
-        app.log(format!("GPU 编码器：{}（体积可能偏差 ±30%）", app.accel.label));
+        app.log(format!(
+            "GPU 编码器：{}（体积可能偏差 ±30%）",
+            app.accel.label
+        ));
     }
     app.log(format!(
         "开始：{} → {}",
         info.name,
-        target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        target
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
     ));
 
     let mut success = false;
@@ -362,7 +371,11 @@ fn run_job(app: &Shared, idx: usize, info: &MediaInfo, opts: &Opts) {
         let cancelled = app.state.lock().unwrap().cancel;
         let mut st = app.state.lock().unwrap();
         if let Some(job) = st.jobs.get_mut(idx) {
-            job.state = if cancelled { "stopped".into() } else { "failed".into() };
+            job.state = if cancelled {
+                "stopped".into()
+            } else {
+                "failed".into()
+            };
             job.percent = if cancelled { job.percent } else { 100.0 };
         }
         if !cancelled {
@@ -386,7 +399,12 @@ fn run_job(app: &Shared, idx: usize, info: &MediaInfo, opts: &Opts) {
 }
 
 /// 返回 Ok(实际编码器名)。stderr 用于解析 `-> h264 (h264_amf)`。
-fn run_cmd(app: &Shared, idx: usize, cmd: &[String], duration: f64) -> Result<Option<String>, String> {
+fn run_cmd(
+    app: &Shared,
+    idx: usize,
+    cmd: &[String],
+    duration: f64,
+) -> Result<Option<String>, String> {
     let mut process = Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdout(Stdio::piped())

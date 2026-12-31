@@ -18,7 +18,11 @@ fn beside_exe() -> Option<Tools> {
     let ffmpeg = dir.join("ffmpeg.exe");
     let ffprobe = dir.join("ffprobe.exe");
     if ffmpeg.is_file() && ffprobe.is_file() {
-        Some(Tools { ffmpeg, ffprobe, source: "external" })
+        Some(Tools {
+            ffmpeg,
+            ffprobe,
+            source: "external",
+        })
     } else {
         None
     }
@@ -34,7 +38,11 @@ fn from_path() -> Option<Tools> {
     };
     let ffmpeg = which("ffmpeg.exe")?;
     let ffprobe = which("ffprobe.exe")?;
-    Some(Tools { ffmpeg, ffprobe, source: "path" })
+    Some(Tools {
+        ffmpeg,
+        ffprobe,
+        source: "path",
+    })
 }
 
 fn extract_embedded() -> Option<Tools> {
@@ -80,7 +88,11 @@ fn extract_embedded() -> Option<Tools> {
         }
         let _ = fs::write(&marker, b"ok");
     }
-    Some(Tools { ffmpeg, ffprobe, source: "embedded" })
+    Some(Tools {
+        ffmpeg,
+        ffprobe,
+        source: "embedded",
+    })
 }
 
 pub fn resolve() -> Result<Tools, String> {
