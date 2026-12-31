@@ -123,10 +123,13 @@ pub fn video_kbps_for_item(
     opts: &EstimateOptions,
 ) -> Result<(u32, bool), String> {
     validate_estimate_options(opts)?;
-    if !item.duration.is_finite() || item.duration <= 0.0 {
-        return Err("输入文件时长无效，无法计算码率或体积".into());
+    if !item.duration.is_finite() || item.duration < 0.0 {
+        return Err("输入文件时长无效".into());
     }
     if let Some(target_mb) = opts.target_size_mb {
+        if item.duration <= 0.0 {
+            return Err("目标容量反算码率需要已知文件时长（当前有时长未知的文件）".into());
+        }
         let target_bytes = target_mb * 1_000_000.0;
         let audio_bps = if item.has_audio { 160_000.0 } else { 0.0 };
         let audio_bytes = audio_bps * item.duration / 8.0;

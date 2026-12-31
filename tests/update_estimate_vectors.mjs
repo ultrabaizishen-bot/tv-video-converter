@@ -21,9 +21,10 @@ const optionSets = [
   { resolution: "1080", bitrate: "custom", custom_mbps: 12.5, fps: "24", accel: "cpu", target_size_mb: null },
   { resolution: "1080", bitrate: "5000", custom_mbps: 5, fps: "src", accel: "cpu", target_size_mb: 1800 },
   { resolution: "360", bitrate: "1000", custom_mbps: 5, fps: "24", accel: "cpu", target_size_mb: 400 },
+  { resolution: "1080", bitrate: "5000", custom_mbps: 5, fps: "src", accel: "cpu", target_size_mb: null },
 ];
 const vectors = optionSets.map((options, i) => {
-  const items = i === 3 || i === 6 ? [baseItems[0]] : baseItems;
+  const items = i === 8 ? [{ ...baseItems[0], duration: 0 }] : (i === 3 || i === 6 ? [baseItems[0]] : baseItems);
   return { name: "vector_" + i, items, options, expected_estimated_bytes: E.estimateFiles(items, options).estimated_bytes };
 });
 fs.writeFileSync(path.join(root, "tests/fixtures/estimate_vectors.json"), JSON.stringify(vectors, null, 2) + "\n");

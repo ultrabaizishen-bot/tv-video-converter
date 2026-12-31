@@ -24,12 +24,16 @@
         reject(err);
         return;
       }
+      const timeoutMs = method === "recommend_parallel" ? 240000
+        : method === "analyze" ? 180000
+        : method === "get_state" ? 15000
+        : 60000;
       setTimeout(() => {
         if (pending.has(id)) {
           pending.delete(id);
           reject(new Error("调用超时：" + method));
         }
-      }, 180000);
+      }, timeoutMs);
     });
   }
 

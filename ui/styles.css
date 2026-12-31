@@ -484,3 +484,128 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: var(--error);
   font-weight: 500;
 }
+
+/* ---------- v3.0.1：文件名单行编辑、预览与精度进度 ---------- */
+.section-hint {
+  margin: -4px 0 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.card__tools { display: flex; align-items: center; gap: 10px; }
+
+.btn-small {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--primary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.btn-small:hover:not(:disabled) { background: rgba(26, 115, 232, 0.07); }
+.btn-small:disabled { color: #8a8d91; border-color: var(--outline); cursor: default; }
+
+.field-stack { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.parallel-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.target-size-row { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); }
+
+.custom input.input-invalid,
+.fileitem__name-input.input-invalid {
+  border-color: var(--error);
+  outline: 1px solid rgba(179, 38, 30, 0.25);
+}
+
+.banner--warn { background: #fef7e0; color: #7a5800; }
+.banner--info { background: #e8f0fe; color: #174ea6; }
+
+.fileitem {
+  align-items: flex-start;
+  padding: 10px 8px;
+  gap: 10px;
+  border-bottom: 1px solid rgba(218, 220, 224, 0.45);
+}
+.fileitem:last-child { border-bottom: none; }
+.fileitem__body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.fileitem__name-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+
+.fileitem__name-input {
+  flex: 1 1 180px;
+  min-width: 120px;
+  max-width: 460px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+.fileitem__name-input:focus { border-color: var(--primary); outline: 2px solid rgba(26, 115, 232, 0.16); }
+.fileitem__name-input:disabled { background: var(--surface-2); color: var(--text-2); }
+.fileitem__ext { font-size: 13px; color: var(--text-2); margin-left: -3px; }
+
+.fileitem__subrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12px;
+}
+.fileitem__out {
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fileitem__estimate { color: var(--primary); font-variant-numeric: tabular-nums; }
+.fileitem__estimate.size-warn { color: var(--error); font-weight: 500; }
+.fileitem__error { color: var(--error); font-size: 12px; word-break: break-word; }
+
+.fileitem__state {
+  flex: 0 0 52px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.file-state--done { color: var(--success); }
+.file-state--failed { color: var(--error); font-weight: 500; }
+.file-state--running { color: var(--primary); }
+
+.progress-num { font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
+.fileitem__pct { min-width: 50px; padding-top: 2px; }
+.progress { height: 8px; }
+.progress__bar--error { background: var(--error); }
+.progress-num { font-weight: 500; color: var(--text); }
+
+.estimate { flex: 1 1 auto; }
+.estimate span.estimate-warn { color: #8a5800; font-weight: 500; }
+
+.license-dialog {
+  width: min(860px, 90vw);
+  max-height: 84vh;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-l);
+  padding: 16px 20px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
+}
+.license-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dialog-head h2 { margin: 0; font-size: 16px; font-weight: 500; }
+.license-dialog pre {
+  max-height: 68vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  background: var(--surface-1);
+  padding: 12px;
+  border-radius: var(--radius-s);
+}
+.compat-warn { color: #8a5800; font-weight: 500; }

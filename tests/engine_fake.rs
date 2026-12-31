@@ -80,6 +80,21 @@ fn same_basename_parallel_keeps_both_and_probe_failure_keeps_id_mapping() {
     assert!(texts.iter().any(|s| s.contains("tag=red")));
     assert!(texts.iter().any(|s| s.contains("tag=blue")));
     assert!(left_temp_files(&env.out).is_empty());
+    let outputs = st["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    for o in outputs {
+        let p = std::path::PathBuf::from(o["path"].as_str().unwrap());
+        assert!(
+            p.is_file(),
+            "outputs 中记录的路径必须真实存在（不能是已改名的 .part）：{}",
+            p.display()
+        );
+        assert!(
+            !o["name"].as_str().unwrap().contains(".part"),
+            "outputs.name 不应保留 .part 名：{}",
+            o["name"]
+        );
+    }
     let logs = st["logs"].as_array().unwrap();
     assert!(
         logs.iter()

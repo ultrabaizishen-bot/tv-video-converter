@@ -53,5 +53,8 @@ assert.equal(E.formatProgress(12.345), "12.3");
 assert.equal(E.formatProgress(0), "0.0");
 assert.equal(E.formatProgress(100), "100.0");
 assert.equal(E.formatProgress(105), "100.0");
+// 时长未知的 TS/流式源在固定码率下仍可转码（预计体积标注未知），但目标容量反算需拒绝。
+assert.doesNotThrow(() => E.estimateFiles([{ ...item, duration: 0 }], base));
+assert.throws(() => E.estimateFiles([{ ...item, duration: 0 }], { ...base, targetSizeMB: 1800 }));
 
 console.log(`estimator tests passed (${vectors.length} shared vectors + edge cases)`);

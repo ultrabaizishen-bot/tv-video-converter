@@ -488,16 +488,10 @@ fn main() {
     // 后台探测硬件编码器，窗口立即可用 CPU 模式。
     {
         let app_gpu = app.clone();
-        let proxy_gpu = event_loop.create_proxy();
         let ffmpeg_path = app.ffmpeg.clone();
         std::thread::spawn(move || {
             let detected = ffmpeg::detect_accel(&ffmpeg_path);
             app_gpu.set_accel(detected);
-            // 发送一次状态快照，前端下一次轮询/env 检查即可看到 GPU 可用状态。
-            let _ = proxy_gpu.send_event(UserEvent::Rpc {
-                id: 0,
-                payload: serde_json::Value::Null,
-            });
         });
     }
 
@@ -512,10 +506,6 @@ fn main() {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Rpc { id, payload }) => {
-                if id == 0 {
-                    // id=0 是后台探测完成提示；递增一个不会占用的回调由前端 env 轮询获取，无需注入 JS。
-                    return;
-                }
                 let json_text = serde_json::to_string(&payload).unwrap_or_else(|_| "null".into());
                 let _ = webview.evaluate_script(&format!(
                     "window.__rpc && window.__rpc.resolve({id}, {json_text});"

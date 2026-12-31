@@ -63,8 +63,9 @@
   }
 
   function videoKbpsForItem(item, opts) {
-    if (!(Number.isFinite(item.duration) && item.duration > 0)) throw new Error("输入文件时长无效");
+    if (!(Number.isFinite(item.duration) && item.duration >= 0)) throw new Error("输入文件时长无效");
     if (opts.targetSizeMB !== null) {
+      if (item.duration <= 0) throw new Error("目标容量反算码率需要已知文件时长");
       const targetBytes = opts.targetSizeMB * 1000000;
       const audioBytes = (item.has_audio ? 160000 : 0) * item.duration / 8;
       const avail = targetBytes / 1.02 - audioBytes;

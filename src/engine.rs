@@ -50,6 +50,7 @@ pub struct EngineState {
     pub percent: f64,
     pub status: String,
     pub logs: Vec<String>,
+    pub log_total: u64,
     pub jobs: Vec<JobState>,
     pub outputs: Vec<MediaInfo>,
     pub parallel: u8,
@@ -69,6 +70,7 @@ impl Default for EngineState {
             percent: 0.0,
             status: "待开始".into(),
             logs: Vec::new(),
+            log_total: 0,
             jobs: Vec::new(),
             outputs: Vec::new(),
             parallel: 2,
@@ -137,6 +139,7 @@ impl App {
     }
 
     fn push_log(st: &mut EngineState, message: impl Into<String>) {
+        st.log_total = st.log_total.wrapping_add(1);
         st.logs.push(message.into());
         if st.logs.len() > MAX_LOGS {
             let drop_n = st.logs.len() - MAX_LOGS;
@@ -483,6 +486,12 @@ fn recompute_progress(st: &mut EngineState) {
     }
     st.percent = if weight_sum > 0.0 {
         sum / weight_sum
+    } else if !st.jobs.is_empty() {
+        st.jobs
+            .iter()
+            .map(|j| j.percent.clamp(0.0, 100.0))
+            .sum::<f64>()
+            / st.jobs.len() as f64
     } else {
         0.0
     };
@@ -614,6 +623,17 @@ fn output_dir_for_source(source: &str, opts: &Opts) -> PathBuf {
     absolute_dir(ffmpeg::output_dir_for(source, opts))
 }
 
+fn clean_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 fn ensure_dir_writable(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("无法创建输出目录 {}：{e}", dir.display()))?;
     let seq = WRITE_TEST_ID.fetch_add(1, Ordering::Relaxed);
@@ -628,7 +648,9 @@ fn ensure_dir_writable(dir: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("输出目录写入测试失败 {}：{e}", dir.display()))?;
     }
     fs::remove_file(&probe_file).map_err(|e| format!("无法清理写入测试文件：{e}"))?;
-    Ok(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+    Ok(clean_verbatim_prefix(
+        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+    ))
 }
 
 struct ReservationEntry {
@@ -886,6 +908,7 @@ fn start_inner(app: &Shared, payload: &Value) -> Result<Value, String> {
             percent: 0.0,
             status: "正在检查输入文件…".into(),
             logs: Vec::new(),
+            log_total: 0,
             jobs,
             outputs: Vec::new(),
             parallel: opts.parallel,
@@ -1124,7 +1147,18 @@ fn run_batch(app: &Shared, batch: Arc<BatchContext>, inputs: Vec<InputSpec>, opt
         if let Some(v) = &vol {
             let needed: u64 = group_ok
                 .iter()
-                .map(|&i| est.files[indices.iter().position(|x| x == &i).unwrap()].estimated_bytes)
+                .map(|&i| {
+                    let e =
+                        est.files[indices.iter().position(|x| x == &i).unwrap()].estimated_bytes;
+                    if e > 0 {
+                        e
+                    } else {
+                        infos[i]
+                            .as_ref()
+                            .map(|m| m.size.max(1.0) as u64)
+                            .unwrap_or(1)
+                    }
+                })
                 .sum();
             if v.free_bytes < needed {
                 for i in group_ok {
@@ -1485,7 +1519,7 @@ fn run_job(
             Ok(_) => {
                 app.set_job_stage(idx, "校验输出");
                 match ffmpeg::verify_output(&app.ffprobe, &part, info, plan) {
-                    Ok(out_info) => {
+                    Ok(mut out_info) => {
                         app.set_job_stage(idx, "提交输出");
                         match commit_verified(
                             &part, &target, use_local, batch, app, idx, &copy_part,
@@ -1506,6 +1540,11 @@ fn run_job(
                                 st.jobs[idx].error = None;
                                 st.jobs[idx].output_path =
                                     Some(target.to_string_lossy().into_owned());
+                                out_info.path = target.to_string_lossy().into_owned();
+                                out_info.name = target
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
                                 st.outputs.push(out_info.clone());
                                 let size_mb = out_info.size / 1_048_576.0;
                                 let label = format!(

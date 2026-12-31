@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'" />
 <title>视频转码器</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
@@ -26,8 +27,7 @@
     <div class="appbar__actions">
       <button id="btnAddFolder" class="btn-text" type="button">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
-          <path d="M3.25 7.6a2.6 2.6 0 012.6-2.6h3.1l1.9 2h7.3a2.6 2.6 0 012.6 2.6v7.1a2.6 2.6 0 01-2.6 2.6h-12.3a2.6 2.6 0 01-2.6-2.6V7.6z"
-                stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M3.25 7.6a2.6 2.6 0 012.6-2.6h3.1l1.9 2h7.3a2.6 2.6 0 012.6 2.6v7.1a2.6 2.6 0 01-2.6 2.6h-12.3a2.6 2.6 0 01-2.6-2.6V7.6z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
         </svg>
         文件夹
       </button>
@@ -40,7 +40,7 @@
     </div>
   </header>
 
-  <div id="banner" class="banner" hidden>
+  <div id="banner" class="banner" role="alert" hidden>
     <span id="bannerText"></span>
   </div>
 
@@ -48,107 +48,77 @@
 
     <section class="card" aria-labelledby="sec-files">
       <div class="card__head">
-        <h2 id="sec-files">文件</h2>
-        <span class="card__meta" id="fileSummary">未添加</span>
+        <h2 id="sec-files">文件与输出名</h2>
+        <div class="card__tools">
+          <span class="card__meta" id="fileSummary">未添加</span>
+          <button id="btnResetNames" class="btn-small" type="button" title="清除手动改名，恢复当前挡位的默认文件名">恢复默认名</button>
+        </div>
       </div>
+      <p class="section-hint">每行可直接修改输出文件名（固定 .mp4）；默认只缩不放，原分辨率不做隐藏限宽。字幕默认不保留。</p>
 
       <div id="emptyState" class="empty">
-        <svg viewBox="0 0 24 24" width="34" height="34" fill="none" aria-hidden="true">
-          <rect x="2.75" y="5.25" width="18.5" height="13.5" rx="3.25" stroke="currentColor" stroke-width="1.6"/>
-          <path d="M7.4 10.4h9.2M7.4 13.9h5.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-        </svg>
         <p>还没有选择文件</p>
-        <span>支持 mp4 / mkv / avi / mov / ts / wmv / rmvb 等格式</span>
+        <span>支持 mp4 / mkv / avi / mov / ts / m2ts / wmv / rmvb / vob 等常见格式</span>
       </div>
 
-      <ul id="fileList" class="filelist" aria-live="polite"></ul>
+      <ul id="fileList" class="filelist" aria-live="off"></ul>
     </section>
 
-    <section class="card" aria-labelledby="sec-res">
+    <section class="card" aria-labelledby="sec-spec">
       <div class="card__head">
-        <h2 id="sec-res">输出规格</h2>
-        <span class="card__meta">电视只认 H.264 8bit + AAC 立体声</span>
+        <h2 id="sec-spec">输出规格</h2>
+        <span class="card__meta">H.264 8bit (yuv420p) + AAC-LC 立体声 48kHz · BT.709</span>
       </div>
 
       <div class="field">
         <span class="field__label">分辨率</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="resolution">
-          <button type="button" role="radio" aria-checked="false" data-value="2160">4K</button>
-          <button type="button" role="radio" aria-checked="false" data-value="1440">1440p</button>
-          <button type="button" role="radio" aria-checked="true" data-value="1080">
-            1080p<span class="chip-tag">推荐</span>
-          </button>
-          <button type="button" role="radio" aria-checked="false" data-value="900">900p</button>
-          <button type="button" role="radio" aria-checked="false" data-value="720">720p</button>
-          <button type="button" role="radio" aria-checked="false" data-value="540">540p</button>
-          <button type="button" role="radio" aria-checked="false" data-value="480">480p</button>
-          <button type="button" role="radio" aria-checked="false" data-value="360">360p</button>
-          <button type="button" role="radio" aria-checked="false" data-value="src">原分辨率</button>
-        </div>
+        <div class="segmented" id="resGroup" role="radiogroup" aria-label="分辨率" data-group="resolution"></div>
       </div>
 
       <div class="field">
         <span class="field__label">码率</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="bitrate">
-          <button type="button" role="radio" aria-checked="true" data-value="auto">
-            自动<span class="chip-tag">画质优先</span>
-          </button>
-          <button type="button" role="radio" aria-checked="false" data-value="20000">20 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="12000">12 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="8000">8 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="6000">6 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="5000">
-            5 Mbps<span class="chip-tag">推荐</span>
-          </button>
-          <button type="button" role="radio" aria-checked="false" data-value="4000">4 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="3000">3 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="2000">2 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="1000">1 Mbps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="custom">自定义</button>
-        </div>
-        <div class="custom" id="customBitrate" hidden>
-          <input id="customMbps" type="number" min="0.3" max="40" step="0.5" value="5" inputmode="decimal" />
-          <span>Mbps</span>
+        <div class="field-stack">
+          <div class="segmented" id="bitrateGroup" role="radiogroup" aria-label="码率" data-group="bitrate"></div>
+          <div class="custom" id="customBitrate" hidden>
+            <input id="customMbps" type="number" min="0.3" max="40" step="0.1" value="5" inputmode="decimal" aria-label="自定义码率 Mbps" />
+            <span>Mbps（0.3–40）</span>
+          </div>
+          <div class="target-size-row">
+            <label class="check-label"><input id="targetSizeToggle" type="checkbox" /> 按单文件目标容量控码率</label>
+            <div class="custom" id="targetSizeWrap" hidden>
+              <input id="targetSizeMB" type="number" min="10" max="100000" step="10" value="3800" inputmode="decimal" aria-label="单文件目标大小 MB" />
+              <span>MB（十进制）</span>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="field">
         <span class="field__label">帧率</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="fps">
-          <button type="button" role="radio" aria-checked="true" data-value="src">
-            保持原样<span class="chip-tag">推荐</span>
-          </button>
-          <button type="button" role="radio" aria-checked="false" data-value="60">60 fps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="50">50 fps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="30">30 fps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="25">25 fps</button>
-          <button type="button" role="radio" aria-checked="false" data-value="24">24 fps</button>
-        </div>
+        <div class="segmented" id="fpsGroup" role="radiogroup" aria-label="帧率" data-group="fps"></div>
       </div>
 
       <div class="field">
         <span class="field__label">编码加速</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="accel" id="accelGroup">
-          <button type="button" role="radio" aria-checked="true" data-value="cpu">
-            CPU<span class="chip-tag">体积最准</span>
-          </button>
-          <button type="button" role="radio" aria-checked="false" data-value="gpu" id="btnAccelGpu">
-            GPU 硬件编码<span class="chip-tag">快 2–5 倍</span>
-          </button>
+        <div class="segmented" role="radiogroup" aria-label="编码加速" id="accelGroup" data-group="accel">
+          <button type="button" role="radio" aria-checked="true" data-value="cpu">CPU<span class="chip-tag">体积准</span></button>
+          <button type="button" role="radio" aria-checked="false" data-value="gpu" id="btnAccelGpu" disabled>GPU 硬件编码<span class="chip-tag">加速</span></button>
         </div>
       </div>
 
       <div class="field">
         <span class="field__label">同时转码</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="sec-res" data-group="parallel">
-          <button type="button" role="radio" aria-checked="false" data-value="1">1</button>
-          <button type="button" role="radio" aria-checked="true" data-value="2">2<span class="chip-tag">推荐</span></button>
-          <button type="button" role="radio" aria-checked="false" data-value="3">3</button>
-          <button type="button" role="radio" aria-checked="false" data-value="4">4</button>
+        <div class="field-stack">
+          <div class="parallel-row">
+            <div class="segmented" id="parallelGroup" role="radiogroup" aria-label="同时转码数量" data-group="parallel"></div>
+            <button id="btnBenchParallel" class="btn-small" type="button" title="用首个文件短片段测试并发 1–3 的实际吞吐">测速推荐并发</button>
+          </div>
+          <p class="hint-inline" id="parallelBenchHint">默认“自动”按片源类型选择并发；也可手动指定 1–4。</p>
         </div>
       </div>
 
-      <p class="hint-inline" id="accelHint">正在检测硬件编码器…</p>
+      <p class="hint-inline" id="accelHint">正在准备硬件编码器检测…</p>
+      <p class="hint-inline compat-warn" id="compatHint" hidden></p>
     </section>
 
     <section class="card" aria-labelledby="sec-out">
@@ -157,14 +127,12 @@
         <span class="card__meta">留空则与源文件同目录</span>
       </div>
       <div class="path-row">
-        <input id="outdir" type="text" placeholder="与源文件同目录" spellcheck="false" />
+        <input id="outdir" type="text" placeholder="与源文件同目录" spellcheck="false" aria-label="输出目录" />
         <button id="btnPickOut" class="btn-outlined" type="button">选择文件夹</button>
-        <button id="btnOpenOut" class="icon-btn" type="button" title="打开文件夹" aria-label="打开文件夹">
+        <button id="btnOpenOut" class="icon-btn" type="button" title="打开输出目录" aria-label="打开输出目录">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
-            <path d="M3.4 8.1a2.6 2.6 0 012.6-2.6h2.9l1.7 1.9h6.9a2.6 2.6 0 012.6 2.6v1.1H3.4V8.1z"
-                  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-            <path d="M3.4 11.1h17.1l-1.5 7.1a2 2 0 01-2 1.6H6.9a2 2 0 01-2-1.6l-1.5-7.1z"
-                  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            <path d="M3.4 8.1a2.6 2.6 0 012.6-2.6h3.1l1.7 1.9h6.9a2.6 2.6 0 012.6 2.6v1.1H3.4V8.1z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            <path d="M3.4 11.1h17.1l-1.5 7.1a2 2 0 01-2 1.6H6.9a2 2 0 01-2-1.6l-1.5-7.1z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
           </svg>
         </button>
       </div>
@@ -173,9 +141,9 @@
     <section class="card" id="progressCard" aria-labelledby="sec-progress">
       <div class="card__head">
         <h2 id="sec-progress">进度</h2>
-        <span class="card__meta" id="progressPct">待开始</span>
+        <span class="card__meta progress-num" id="progressPct">0.0%</span>
       </div>
-      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="progress" id="progressTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
         <div class="progress__bar" id="progressBar"></div>
       </div>
       <p class="status" id="statusText" aria-live="polite">选择文件后点击「开始转码」</p>
@@ -190,15 +158,25 @@
   <footer class="actionbar">
     <div class="estimate">
       <strong id="estSize">—</strong>
-      <span id="estHint">等待选择文件</span>
+      <span id="estRange">等待选择文件</span>
+      <span id="estHint">预计大小随上方选项实时变化</span>
     </div>
     <div class="actionbar__buttons">
+      <button id="btnLicenses" class="btn-text" type="button">许可与源码</button>
       <button id="btnCancel" class="btn-text" type="button" hidden>停止</button>
       <button id="btnStart" class="btn-filled btn-filled--lg" type="button" disabled>开始转码</button>
     </div>
   </footer>
-
 </div>
+
+<dialog id="licenseDialog" class="license-dialog">
+  <div class="dialog-head">
+    <h2>许可证与 FFmpeg 对应源码信息</h2>
+    <button id="btnCloseLicense" class="btn-small" type="button">关闭</button>
+  </div>
+  <pre id="licenseText">加载中…</pre>
+</dialog>
+
 <script src="app.js"></script>
 </body>
 </html>
