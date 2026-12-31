@@ -1,0 +1,87 @@
+name: release
+
+# 仅推送标签触发；建议在 GitHub 仓库 Settings -> Environments 为 release 环境启用人工审批后再推送标签。
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify tag matches Cargo version
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $cargo = Get-Content -Raw -LiteralPath Cargo.toml
+          if ($cargo -notmatch ('(?m)^version = "' + [regex]::Escape($tag.TrimStart('v')) + '"')) {
+              throw "Tag $tag does not match Cargo.toml version"
+          }
+
+      - name: Prepare pinned FFmpeg
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -PrepareOnly
+
+      - name: Run tests before packaging
+        run: |
+          node tests/estimator.test.mjs
+          cargo test --locked --all-targets -- --test-threads=1
+          cargo clippy --locked --all-targets -- -D warnings
+          python scripts/check_osv.py
+
+      - name: Collect corresponding source materials
+        run: |
+          $srcOut = Join-Path $env:GITHUB_WORKSPACE 'source-materials'
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/collect_corresponding_source.ps1 `
+              -OutputDir $srcOut -BinaryZip (Join-Path $env:GITHUB_WORKSPACE 'assets/ffmpeg.zip')
+          if ($LASTEXITCODE -ne 0) { throw "source material collection failed ($LASTEXITCODE)" }
+
+      - name: Build release package (requires source materials and license files)
+        run: |
+          $srcZip = Get-ChildItem -Path (Join-Path $env:GITHUB_WORKSPACE 'source-materials') -Filter '*Corresponding-Source*.zip' | Select-Object -First 1
+          if (-not $srcZip) { throw 'Corresponding-Source zip missing' }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist-release'
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -SkipFfmpeg `
+              -OutputDir $out -SourceArchive $srcZip.FullName -RequireSourceMaterials
+          if ($LASTEXITCODE -ne 0) { throw "release build failed ($LASTEXITCODE)" }
+
+      - name: Selftest release binary
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist-release/TVVideoPro.exe'
+          & $exe --selftest --selftest-output (Join-Path $env:RUNNER_TEMP 'release-selftest.json') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "release binary selftest failed ($LASTEXITCODE)" }
+
+      - name: Publish via GitHub CLI (idempotent assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist-release'
+          $notes = Join-Path $env:GITHUB_WORKSPACE ("docs/RELEASE-" + $tag + ".md")
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+              if (Test-Path -LiteralPath $notes) {
+                  gh release create $tag --title "TVVideoPro $tag" --notes-file $notes --verify-tag
+              } else {
+                  gh release create $tag --title "TVVideoPro $tag" --generate-notes --verify-tag
+              }
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+          $files = @(
+              (Join-Path $dist 'TVVideoPro.exe'),
+              (Join-Path $dist 'SHA256SUMS.txt'),
+              (Join-Path $dist 'THIRD_PARTY_NOTICES.md')
+          )
+          $srcFiles = Get-ChildItem -Path $dist -Filter '*Corresponding-Source*.zip'
+          foreach ($f in $srcFiles) { $files += $f.FullName }
+          gh release upload $tag $files --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }

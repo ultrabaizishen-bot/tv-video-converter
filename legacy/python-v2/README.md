@@ -4,7 +4,7 @@
 
 双击 `TVVideoPro.exe` 即可运行，无需安装 Python。
 
-> v1 是 PowerShell + ffmpeg 的脚本工具，已归档到 [legacy/](legacy/) 目录，仅作历史留存。
+> 本目录是已归档的 Python v2 历史代码，仅供查看，不再维护或随 v3 发布。v1 PowerShell 脚本位于上级 [legacy/](../) 目录。
 
 ## v2.1.0 更新
 
@@ -80,22 +80,22 @@
 ## 从源码运行 / 重新打包
 
 ```powershell
-# 一键：建 venv、装依赖、生成图标、打包
-powershell -ExecutionPolicy Bypass -File build.ps1
+# 归档修复后，脚本直接从本目录的 app.py / tools / ui 读取文件（仅历史参考）：
+powershell -ExecutionPolicy Bypass -File legacy\python-v2\build.ps1
 ```
 
-等价的命令：
+等价的命令（在仓库根目录执行）：
 
 ```powershell
-python -m venv venv
-venv\Scripts\pip install pywebview==5.4 pyinstaller pillow
-venv\Scripts\python src\tools\make_icon.py
-cd src
-..\venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed `
+Set-Location legacy\python-v2
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install pywebview==5.4 pyinstaller pillow
+.venv\Scripts\python.exe tools\make_icon.py
+.venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed `
     --name TVVideoPro --icon assets\icon.ico --add-data "ui;ui" app.py
 ```
 
-产物在 `src\dist\TVVideoPro.exe`（约 13 MB）。
+历史产物位于该归档目录的 `dist\TVVideoPro.exe`。当前主产品请使用根目录 README 的 Rust v3 构建方式。
 
 自检（无界面）：`TVVideoPro.exe --selftest`，结果写入 `%TEMP%\tvvideopro_selftest.json`，包含 ffmpeg 检测、硬件编码器、界面资源状态。
 

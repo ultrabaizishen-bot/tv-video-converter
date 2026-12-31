@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Prepare pinned FFmpeg (PowerShell 5.1 compatible script)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -PrepareOnly
+
+      - name: Frontend pure-function tests
+        run: node tests/estimator.test.mjs
+
+      - name: Rust format, tests and clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --all-targets -- --test-threads=1
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Release build
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist-ci'
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -SkipFfmpeg -OutputDir $out
+          if ($LASTEXITCODE -ne 0) { throw "release build failed ($LASTEXITCODE)" }
+
+      - name: Selftest exits non-zero on missing runtime and zero on healthy runtime
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist-ci/TVVideoPro.exe'
+          $okReport = Join-Path $env:RUNNER_TEMP 'selftest-ok.json'
+          & $exe --selftest --selftest-output $okReport | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "healthy selftest failed ($LASTEXITCODE)" }
+          $j = Get-Content -Raw -LiteralPath $okReport | ConvertFrom-Json
+          if (-not $j.ok -or -not $j.smoke_encode.ok) { throw "selftest JSON did not confirm smoke encode" }
+
+          $emptyDir = Join-Path $env:RUNNER_TEMP 'empty-external-ffmpeg'
+          New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+          $env:TVVIDEOPRO_EXTERNAL_FFMPEG_DIR = $emptyDir
+          $badReport = Join-Path $env:RUNNER_TEMP 'selftest-fail.json'
+          & $exe --selftest --selftest-output $badReport | Out-Null
+          $code = $LASTEXITCODE
+          [Environment]::SetEnvironmentVariable('TVVIDEOPRO_EXTERNAL_FFMPEG_DIR', $null, 'Process')
+          if ($code -eq 0) { throw 'selftest returned 0 when runtime resolution was forced to fail' }
+
+      - name: OSV dependency vulnerability check (Windows target)
+        run: python scripts/check_osv.py

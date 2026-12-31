@@ -1,11 +1,11 @@
-# 构建脚本：生成图标 → PyInstaller 打包单文件 exe
+﻿# 构建脚本：生成图标 → PyInstaller 打包单文件 exe
 # 用法：powershell -ExecutionPolicy Bypass -File build.ps1
 
 param([string]$Python = "python")
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$src = Join-Path $root 'src'
+$src = $root
 $venv = Join-Path $root '.venv'
 $py = Join-Path $venv 'Scripts\python.exe'
 

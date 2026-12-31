@@ -1,8 +1,7 @@
-# 在发布机（需联网）收集与内嵌 FFmpeg 对应的源码与构建材料。
-# 注意：本脚本生成可追溯的源码获取包与构建脚本快照；正式对外发布前仍应由发布者核验
-# 所有静态/动态依赖的实际源码归档或符合 GPLv3 第 6 条的书面要约，并取得法律确认。
+# Collect traceable source/build materials for the pinned FFmpeg binary package (ASCII-only source).
 param(
-    [string]$OutputDir = (Join-Path $PSScriptRoot '..\dist\corresponding-source')
+    [string]$OutputDir = (Join-Path $PSScriptRoot '..\dist\corresponding-source'),
+    [string]$BinaryZip = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,40 +13,51 @@ $assetUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$t
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $stage = Join-Path $OutputDir ("stage-" + $buildCommit.Substring(0, 12))
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-# 1. 精确的 FFmpeg-Builds 构建脚本快照（Dockerfile / ffbuild 脚本固定了所有依赖版本与校验值）。
-$btbnTar = Join-Path $stage 'ffbuild-scripts.tar.gz'
-& curl.exe -L --fail --retry 3 -o $btbnTar "https://codeload.github.com/FFmpeg-Builds/FFmpeg-Builds/tar.gz/$buildCommit"
-if ($LASTEXITCODE -ne 0) { throw "下载构建脚本快照失败（exit $LASTEXITCODE）" }
+try {
+    # 1. Exact FFmpeg-Builds script snapshot (ffbuild scripts pin dependency versions and checksums).
+    $btbnTar = Join-Path $stage 'ffbuild-scripts.tar.gz'
+    & curl.exe -L --fail --retry 3 --connect-timeout 30 --max-time 900 -o $btbnTar "https://codeload.github.com/FFmpeg-Builds/FFmpeg-Builds/tar.gz/$buildCommit"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download build-script snapshot (exit $LASTEXITCODE)" }
 
-# 2. 精确的 FFmpeg 源码快照。
-$ffTar = Join-Path $stage 'ffmpeg-source.tar.gz'
-& curl.exe -L --fail --retry 3 -o $ffTar "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/$ffmpegCommit"
-if ($LASTEXITCODE -ne 0) { throw "下载 FFmpeg 源码快照失败（exit $LASTEXITCODE）" }
+    # 2. Exact FFmpeg source snapshot.
+    $ffTar = Join-Path $stage 'ffmpeg-source.tar.gz'
+    & curl.exe -L --fail --retry 3 --connect-timeout 30 --max-time 900 -o $ffTar "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/$ffmpegCommit"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download FFmpeg source snapshot (exit $LASTEXITCODE)" }
 
-# 3. 完整二进制包快照（用于核对构建环境版本信息）。
-$binZip = Join-Path $stage 'ffmpeg-win64-gpl-shared.zip'
-& curl.exe -L --fail --retry 3 -o $binZip $assetUrl
-if ($LASTEXITCODE -ne 0) { throw "下载二进制包失败（exit $LASTEXITCODE）" }
-$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $binZip).Hash.ToLowerInvariant()
-if ($actual -ne $zipSha) { throw "二进制包 SHA-256 不符：$actual" }
+    # 3. Reuse local verified binary archive or download the pinned one (for version/config cross-check).
+    $binZip = Join-Path $stage 'ffmpeg-win64-gpl-shared.zip'
+    if ($BinaryZip -and (Test-Path -LiteralPath $BinaryZip -PathType Leaf)) {
+        Copy-Item -LiteralPath $BinaryZip -Destination $binZip -Force
+    } else {
+        & curl.exe -L --fail --retry 3 --connect-timeout 30 --max-time 1800 -o $binZip $assetUrl
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download binary archive (exit $LASTEXITCODE)" }
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $binZip).Hash.ToLowerInvariant()
+    if ($actual -ne $zipSha) { throw "Binary archive SHA-256 mismatch: $actual" }
 
-$manifest = [ordered]@{
-    generatedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
-    releaseTag = $tag
-    buildScriptCommit = $buildCommit
-    ffmpegSourceCommit = $ffmpegCommit
-    binaryZipSha256 = $zipSha
-    license = 'GPL-3.0 (详见 licenses/GPL-3.0.txt 与包内 LICENSE.txt)'
-    note = 'FFmpeg-Builds 脚本通过 ffbuild 配置固定第三方库版本与 SHA-256。发布者需按 GPLv3 第 6 条提供全部对应依赖源码或有效书面要约。'
+    $manifest = [ordered]@{
+        generatedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+        releaseTag = $tag
+        buildScriptCommit = $buildCommit
+        ffmpegSourceCommit = $ffmpegCommit
+        binaryZipSha256 = $zipSha
+        license = 'GPL-3.0'
+        note = 'The build script snapshot pins third-party versions and hashes via ffbuild. Before public release, provide all corresponding third-party source archives or a valid written offer per GPLv3 section 6, and obtain legal review.'
+    }
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $stage 'corresponding-source-manifest.json')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\licenses\GPL-3.0.txt') -Destination (Join-Path $stage 'LICENSE-GPL-3.0.txt') -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\THIRD_PARTY_NOTICES.md') -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md') -Force
+
+    $archive = Join-Path $OutputDir 'TVVideoPro-3.0.1-FFmpeg-Corresponding-Source-Materials.zip'
+    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+    # 二进制 zip 仅用于哈希核验，不重复塞进源码材料包，避免多打包约 90 MB。
+    Remove-Item -LiteralPath $binZip -Force
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -CompressionLevel Optimal
+    Write-Host "Source materials archive created: $archive"
 }
-$manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $stage 'corresponding-source-manifest.json')
-Copy-Item (Join-Path $PSScriptRoot '..\licenses\GPL-3.0.txt') (Join-Path $stage 'LICENSE-GPL-3.0.txt') -Force
-
-$archive = Join-Path $OutputDir 'TVVideoPro-3.0.1-FFmpeg-Corresponding-Source-Materials.zip'
-if (Test-Path $archive) { Remove-Item -Force $archive }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -CompressionLevel Optimal
-Remove-Item -Recurse -Force $stage
-Write-Host "已生成源码材料包：$archive"
+finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
+}

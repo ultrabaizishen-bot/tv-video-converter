@@ -4,7 +4,6 @@
 *.png
 encode-*.ps1
 run-real.ps1
-test_*.py
 build/
 dist/
 *.spec
@@ -13,4 +12,4 @@ __pycache__/
 
 target/
 assets/ffmpeg.zip
-
+*.WebView2/
