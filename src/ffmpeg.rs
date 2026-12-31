@@ -1,13 +1,15 @@
-//! ffmpeg 相关：媒体探测、硬件编码器探测、命令构建、进度与日志解析。
+//! FFmpeg 探测、严格参数计划、命令构建、编码器解析与输出硬校验。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::estimate::{self, EstimateItem, EstimateOptions};
 use crate::presets;
+use crate::proc::{run_process, ProcessConfig};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -24,6 +26,53 @@ pub struct MediaInfo {
     pub acodec: String,
     pub channels: u32,
     pub has_audio: bool,
+    #[serde(default)]
+    pub rotation: i32,
+    #[serde(default)]
+    pub field_order: String,
+    #[serde(default)]
+    pub color_space: String,
+    #[serde(default)]
+    pub color_primaries: String,
+    #[serde(default)]
+    pub color_transfer: String,
+    #[serde(default)]
+    pub color_range: String,
+    #[serde(default)]
+    pub video_bitrate: f64,
+    #[serde(default)]
+    pub video_stream_index: u32,
+    #[serde(default)]
+    pub audio_stream_index: Option<u32>,
+}
+
+impl MediaInfo {
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        if self.rotation.rem_euclid(360) % 180 != 0 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    pub fn is_interlaced(&self) -> bool {
+        matches!(
+            self.field_order.as_str(),
+            "tt" | "bb" | "tb" | "bt" | "mixed"
+        )
+    }
+
+    pub fn to_estimate_item(&self) -> EstimateItem {
+        EstimateItem {
+            duration: self.duration,
+            width: self.width,
+            height: self.height,
+            rotation: self.rotation,
+            fps: self.fps,
+            video_bitrate: self.video_bitrate,
+            has_audio: self.has_audio,
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -35,6 +84,15 @@ pub struct Accel {
     pub available: BTreeMap<String, String>,
 }
 
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Features {
+    pub libplacebo: bool,
+    pub zscale: bool,
+    pub tonemap: bool,
+    pub libx264: bool,
+    pub aac: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Opts {
     pub resolution: String,
@@ -43,7 +101,13 @@ pub struct Opts {
     pub fps: String,
     pub accel: String,
     pub parallel: u8,
+    pub parallel_auto: bool,
     pub outdir: String,
+    pub target_size_mb: Option<f64>,
+    pub max_duration_sec: Option<f64>,
+    pub libplacebo: bool,
+    pub zscale: bool,
+    pub tonemap: bool,
 }
 
 impl Default for Opts {
@@ -55,58 +119,226 @@ impl Default for Opts {
             fps: "src".into(),
             accel: "cpu".into(),
             parallel: 2,
+            parallel_auto: true,
             outdir: String::new(),
+            target_size_mb: None,
+            max_duration_sec: None,
+            libplacebo: true,
+            zscale: true,
+            tonemap: true,
         }
     }
 }
 
-fn run_capture(exe: &Path, args: &[&str]) -> (i32, String, String) {
-    let output = Command::new(exe)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    match output {
-        Ok(o) => (
-            o.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&o.stdout).to_string(),
-            String::from_utf8_lossy(&o.stderr).to_string(),
-        ),
-        Err(e) => (-1, String::new(), e.to_string()),
+impl Opts {
+    pub fn from_payload(
+        payload: &serde_json::Value,
+        features: &Features,
+        gpu_available: bool,
+    ) -> Result<Self, String> {
+        let resolution = payload["resolution"].as_str().unwrap_or("1080").to_string();
+        let bitrate = payload["bitrate"].as_str().unwrap_or("auto").to_string();
+        let fps = payload["fps"].as_str().unwrap_or("src").to_string();
+        let accel = payload["accel"].as_str().unwrap_or("cpu").to_string();
+        if !presets::is_valid_resolution(&resolution) {
+            return Err(format!("不支持的分辨率挡位：{resolution}"));
+        }
+        if !presets::is_valid_bitrate(&bitrate) {
+            return Err(format!("不支持的码率挡位：{bitrate}"));
+        }
+        if !presets::is_valid_fps(&fps) {
+            return Err(format!("不支持的帧率挡位：{fps}"));
+        }
+        if accel != "cpu" && accel != "gpu" {
+            return Err(format!("不支持的编码加速方式：{accel}"));
+        }
+        if accel == "gpu" && !gpu_available {
+            return Err("本机未检测到可用硬件编码器，请选择 CPU 编码".into());
+        }
+
+        let custom_mbps = payload["customMbps"].as_f64().unwrap_or(5.0);
+        if presets::bitrate_kbps(&bitrate, custom_mbps).is_none() {
+            return Err("自定义码率必须是 0.3–40 之间的数值（Mbps）".into());
+        }
+
+        let (parallel, parallel_auto) = match &payload["parallel"] {
+            serde_json::Value::String(s) if s == "auto" => (2, true),
+            serde_json::Value::Null => (2, true),
+            v => {
+                let n = v
+                    .as_u64()
+                    .filter(|n| (1..=4).contains(n))
+                    .ok_or("同时转码数量必须为 1–4 或 auto")?;
+                (n as u8, false)
+            }
+        };
+
+        let target_size_mb = match payload.get("targetSizeMB") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let mb = v.as_f64().ok_or("目标大小必须是数值（MB）")?;
+                if !mb.is_finite() || !(10.0..=100_000.0).contains(&mb) {
+                    return Err("单文件目标大小必须在 10–100000 MB 之间".into());
+                }
+                Some(mb)
+            }
+        };
+
+        let max_duration_sec = match payload.get("maxDurationSec") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let d = v.as_f64().ok_or("maxDurationSec 必须是数值")?;
+                if !d.is_finite() || !(0.1..=86_400.0).contains(&d) {
+                    return Err("maxDurationSec 必须在 0.1–86400 秒之间".into());
+                }
+                Some(d)
+            }
+        };
+
+        Ok(Self {
+            resolution,
+            bitrate,
+            custom_mbps,
+            fps,
+            accel,
+            parallel,
+            parallel_auto,
+            outdir: payload["outdir"].as_str().unwrap_or("").trim().to_string(),
+            target_size_mb,
+            max_duration_sec,
+            libplacebo: features.libplacebo,
+            zscale: features.zscale,
+            tonemap: features.tonemap,
+        })
+    }
+
+    pub fn to_estimate_options(&self) -> EstimateOptions {
+        EstimateOptions {
+            resolution: self.resolution.clone(),
+            bitrate: self.bitrate.clone(),
+            custom_mbps: self.custom_mbps,
+            fps: self.fps.clone(),
+            accel: self.accel.clone(),
+            target_size_mb: self.target_size_mb,
+        }
+    }
+
+    pub fn use_gpu(&self) -> bool {
+        self.accel == "gpu"
+    }
+}
+
+fn run_capture(
+    exe: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<crate::proc::ProcessOutcome, String> {
+    run_process(
+        exe,
+        args,
+        ProcessConfig {
+            timeout,
+            ..Default::default()
+        },
+    )
+}
+
+fn absolute_path_string(path: &str) -> String {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_string_lossy().into_owned()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| PathBuf::from(p))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
 pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
-    let (code, out, err) = run_capture(
+    probe_with_cancel(ffprobe, path, None)
+}
+
+pub fn probe_with_cancel(
+    ffprobe: &Path,
+    path: &str,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<MediaInfo, String> {
+    let full_path = absolute_path_string(path);
+    let args = vec![
+        "-v".into(),
+        "error".into(),
+        "-print_format".into(),
+        "json".into(),
+        "-show_streams".into(),
+        "-show_format".into(),
+        full_path.clone(),
+    ];
+    let out = run_process(
         ffprobe,
-        &[
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-            path,
-        ],
-    );
-    if code != 0 || out.trim().is_empty() {
+        &args,
+        ProcessConfig {
+            timeout: Duration::from_secs(25),
+            cancel,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("无法读取媒体信息（{path}）：{e}"))?;
+    if out.cancelled {
+        return Err("媒体探测已取消".into());
+    }
+    if out.timed_out {
+        return Err(format!("媒体探测超时：{}", file_name(path)));
+    }
+    if !out.success() || out.stdout.trim_ascii().is_empty() {
         return Err(format!(
             "无法读取媒体信息：{} {}",
             file_name(path),
-            err.trim()
+            summarize_stderr(&out.stderr_text())
         ));
     }
-    let json: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    if out.stdout_truncated {
+        return Err(format!(
+            "媒体元数据 JSON 过大（{}），已拒绝解析",
+            file_name(path)
+        ));
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe JSON 解析失败：{e}"))?;
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
+
+    let is_real_video = |s: &serde_json::Value| {
+        s["codec_type"].as_str() == Some("video")
+            && s["disposition"]["attached_pic"].as_u64().unwrap_or(0) != 1
+    };
     let video = streams
         .iter()
-        .find(|s| s["codec_type"] == "video")
+        .find(|s| is_real_video(s))
+        .or_else(|| {
+            streams
+                .iter()
+                .find(|s| s["codec_type"].as_str() == Some("video"))
+        })
         .ok_or_else(|| format!("文件里没有视频流：{}", file_name(path)))?;
-    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
-    let fmt = &json["format"];
 
-    let fps = parse_fps(video["avg_frame_rate"].as_str().unwrap_or("0/1"));
+    let audio_streams: Vec<&serde_json::Value> = streams
+        .iter()
+        .filter(|s| s["codec_type"].as_str() == Some("audio"))
+        .collect();
+    let audio = audio_streams
+        .iter()
+        .copied()
+        .find(|s| s["disposition"]["default"].as_u64().unwrap_or(0) == 1)
+        .or_else(|| audio_streams.first().copied());
+
+    let fmt = &json["format"];
+    let fps_avg = parse_fps(video["avg_frame_rate"].as_str().unwrap_or("0/1"));
+    let fps = if fps_avg > 0.0 {
+        fps_avg
+    } else {
+        parse_fps(video["r_frame_rate"].as_str().unwrap_or("0/1"))
+    };
     let transfer = video["color_transfer"]
         .as_str()
         .unwrap_or("")
@@ -115,10 +347,25 @@ pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
         .as_str()
         .unwrap_or("")
         .to_lowercase();
-    let hdr = transfer == "smpte2084" || transfer == "arib-std-b67" || primaries == "bt2020";
+    let color_space = video["color_space"].as_str().unwrap_or("").to_lowercase();
+    let hdr = transfer == "smpte2084" || transfer == "arib-std-b67";
+    let rotation = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|s| s["rotation"].as_i64()))
+        .unwrap_or(0) as i32;
+    let bit_rate = video["bit_rate"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| {
+            fmt["bit_rate"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|v| v * 0.95)
+        })
+        .unwrap_or(0.0);
 
     Ok(MediaInfo {
-        path: path.to_string(),
+        path: full_path,
         name: file_name(path),
         size: fmt["size"]
             .as_str()
@@ -127,6 +374,7 @@ pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
         duration: fmt["duration"]
             .as_str()
             .and_then(|s| s.parse().ok())
+            .or_else(|| video["duration"].as_str().and_then(|s| s.parse().ok()))
             .unwrap_or(0.0),
         width: video["width"].as_u64().unwrap_or(0) as u32,
         height: video["height"].as_u64().unwrap_or(0) as u32,
@@ -140,6 +388,15 @@ pub fn probe(ffprobe: &Path, path: &str) -> Result<MediaInfo, String> {
             .to_string(),
         channels: audio.and_then(|a| a["channels"].as_u64()).unwrap_or(0) as u32,
         has_audio: audio.is_some(),
+        rotation,
+        field_order: video["field_order"].as_str().unwrap_or("").to_string(),
+        color_space,
+        color_primaries: primaries,
+        color_transfer: transfer,
+        color_range: video["color_range"].as_str().unwrap_or("").to_lowercase(),
+        video_bitrate: bit_rate,
+        video_stream_index: video["index"].as_u64().unwrap_or(0) as u32,
+        audio_stream_index: audio.and_then(|a| a["index"].as_u64()).map(|v| v as u32),
     })
 }
 
@@ -167,28 +424,59 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
-    let (code, _out, _err) = run_capture(
-        ffmpeg,
-        &[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=256x144:d=0.2",
-            "-c:v",
-            encoder,
-            "-f",
-            "null",
-            "-",
-        ],
-    );
-    code == 0
+fn list_has_token(text: &str, token: &str) -> bool {
+    text.split_whitespace().any(|t| t == token)
 }
 
-/// 探测硬件编码器：列表里存在 ≠ 本机可用，必须实际试编一次。
+pub fn detect_features(ffmpeg: &Path) -> Features {
+    let filters = run_capture(
+        ffmpeg,
+        &["-hide_banner".into(), "-filters".into()],
+        Duration::from_secs(12),
+    )
+    .ok()
+    .map(|o| o.stdout_text())
+    .unwrap_or_default();
+    let encoders = run_capture(
+        ffmpeg,
+        &["-hide_banner".into(), "-encoders".into()],
+        Duration::from_secs(12),
+    )
+    .ok()
+    .map(|o| o.stdout_text())
+    .unwrap_or_default();
+    Features {
+        libplacebo: list_has_token(&filters, "libplacebo"),
+        zscale: list_has_token(&filters, "zscale"),
+        tonemap: list_has_token(&filters, "tonemap"),
+        libx264: list_has_token(&encoders, "libx264"),
+        aac: list_has_token(&encoders, "aac"),
+    }
+}
+
+fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
+    run_capture(
+        ffmpeg,
+        &[
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=black:s=256x144:d=0.2".into(),
+            "-c:v".into(),
+            encoder.into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ],
+        Duration::from_secs(12),
+    )
+    .map(|o| o.success())
+    .unwrap_or(false)
+}
+
 pub fn detect_accel(ffmpeg: &Path) -> Accel {
     let mut accel = Accel {
         cpu_logical: std::thread::available_parallelism()
@@ -196,17 +484,24 @@ pub fn detect_accel(ffmpeg: &Path) -> Accel {
             .unwrap_or(4),
         ..Default::default()
     };
-    let (code, out, _err) = run_capture(ffmpeg, &["-hide_banner", "-encoders"]);
-    if code != 0 {
+    let Ok(out) = run_capture(
+        ffmpeg,
+        &["-hide_banner".into(), "-encoders".into()],
+        Duration::from_secs(12),
+    ) else {
+        return accel;
+    };
+    if !out.success() {
         return accel;
     }
+    let text = out.stdout_text();
     let candidates = [
         ("h264_nvenc", "NVIDIA NVENC"),
         ("h264_qsv", "Intel QuickSync"),
         ("h264_amf", "AMD AMF"),
     ];
     for (name, label) in candidates {
-        if out.contains(name) {
+        if list_has_token(&text, name) {
             accel.available.insert(name.to_string(), label.to_string());
         }
     }
@@ -221,271 +516,562 @@ pub fn detect_accel(ffmpeg: &Path) -> Accel {
     accel
 }
 
-fn scale_filter(info: &MediaInfo, target_h: u32) -> Option<String> {
-    if target_h == 0 {
-        if info.width > 1920 {
-            return Some("scale=1920:-2:flags=lanczos".to_string());
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaPlan {
+    pub width: u32,
+    pub height: u32,
+    pub out_fps: f64,
+    pub level: String,
+    pub kbps: u32,
+    pub crf: u32,
+    pub scale: bool,
+    pub deinterlace: bool,
+    pub expected_duration: f64,
+}
+
+pub fn level_for(width: u32, height: u32, fps: f64, vbv_kbps: u32) -> Result<String, String> {
+    // (level, 最大帧宏块数, 最大宏块速率 MB/s, High Profile 最大码率 kbps)
+    const LEVELS: &[(&str, u64, f64, u32)] = &[
+        ("3.1", 3_600, 108_000.0, 17_500),
+        ("4.0", 8_192, 245_760.0, 25_000),
+        ("4.2", 8_704, 522_240.0, 62_500),
+        ("5.0", 22_080, 589_824.0, 135_000),
+        ("5.1", 36_864, 983_040.0, 240_000),
+        ("5.2", 36_864, 2_073_600.0, 240_000),
+    ];
+    let mbs = (width as u64).div_ceil(16) * (height as u64).div_ceil(16);
+    let mb_rate = mbs as f64 * fps.max(1.0);
+    for (name, max_mbs, max_rate, max_kbps) in LEVELS {
+        if mbs <= *max_mbs && mb_rate <= *max_rate && vbv_kbps <= *max_kbps {
+            return Ok((*name).to_string());
         }
-        None
-    } else if info.height > target_h {
-        Some(format!("scale=-2:{}:flags=lanczos", target_h))
+    }
+    Err(format!(
+        "输出规格 {width}x{height}@{fps:.2} / VBV {vbv_kbps}k 超出 H.264 Level 5.2 能力范围"
+    ))
+}
+
+pub fn build_plan(info: &MediaInfo, opts: &Opts) -> Result<MediaPlan, String> {
+    let (dw, dh) = info.display_dimensions();
+    if dw == 0 || dh == 0 {
+        return Err(format!(
+            "视频尺寸无效：{} ({}x{})",
+            info.name, info.width, info.height
+        ));
+    }
+    let (width, height) =
+        estimate::effective_dimensions(info.width, info.height, info.rotation, &opts.resolution);
+    let target_h = presets::resolution(&opts.resolution).height;
+    let scale = target_h > 0 && dh > target_h;
+    let out_fps = if opts.fps == "src" {
+        if info.fps.is_finite() && info.fps > 0.0 {
+            info.fps
+        } else {
+            30.0
+        }
     } else {
-        None
+        opts.fps
+            .parse::<f64>()
+            .map_err(|_| format!("非法帧率：{}", opts.fps))?
+    };
+    let kbps = if opts.target_size_mb.is_some() || opts.bitrate != "auto" {
+        estimate::video_kbps_for_item(&info.to_estimate_item(), &opts.to_estimate_options())?.0
+    } else {
+        0
+    };
+    let vbv = if kbps > 0 {
+        (kbps as u64 * 12).div_ceil(10).min(u32::MAX as u64) as u32
+    } else {
+        0
+    };
+    let level = level_for(width, height, out_fps, vbv)?;
+    Ok(MediaPlan {
+        width,
+        height,
+        out_fps,
+        level,
+        kbps,
+        crf: if height >= 1080 { 21 } else { 23 },
+        scale,
+        deinterlace: info.is_interlaced(),
+        expected_duration: opts
+            .max_duration_sec
+            .map(|d| d.min(info.duration))
+            .unwrap_or(info.duration),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    Sdr,
+    Placebo,
+    Software,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptSpec {
+    pub gpu: bool,
+    pub color: ColorMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    Cancelled,
+    Filter,
+    Encoder,
+    InputOrOutput,
+    Timeout,
+    Verify,
+}
+
+pub fn initial_attempt(info: &MediaInfo, opts: &Opts) -> AttemptSpec {
+    let color = if !info.hdr {
+        ColorMode::Sdr
+    } else if opts.libplacebo {
+        ColorMode::Placebo
+    } else if opts.zscale && opts.tonemap {
+        ColorMode::Software
+    } else {
+        ColorMode::Sdr
+    };
+    AttemptSpec {
+        gpu: opts.use_gpu(),
+        color,
     }
 }
 
-fn level_for(out_h: u32, out_fps: f64) -> &'static str {
-    if out_h >= 1080 && out_fps > 31.0 {
-        "4.2"
+pub fn next_attempt(
+    current: AttemptSpec,
+    kind: FailureKind,
+    opts: &Opts,
+    attempted: &[AttemptSpec],
+) -> Option<AttemptSpec> {
+    let has = |s: AttemptSpec| attempted.contains(&s);
+    let candidate = match kind {
+        FailureKind::Cancelled | FailureKind::Timeout | FailureKind::InputOrOutput => return None,
+        FailureKind::Filter => match current.color {
+            ColorMode::Placebo if opts.zscale && opts.tonemap => AttemptSpec {
+                gpu: current.gpu,
+                color: ColorMode::Software,
+            },
+            _ => return None,
+        },
+        FailureKind::Encoder | FailureKind::Verify => {
+            if !current.gpu {
+                return None;
+            }
+            AttemptSpec {
+                gpu: false,
+                color: current.color,
+            }
+        }
+    };
+    if candidate == current || has(candidate) {
+        None
     } else {
-        "4.0"
+        Some(candidate)
     }
 }
 
-fn gpu_codec_args(encoder: &str, kbps: u32, crf_like: u32, level: &str) -> Vec<String> {
+fn scale_filter(plan: &MediaPlan) -> String {
+    format!(
+        "scale={}:{}:flags=lanczos:in_color_matrix=auto:out_color_matrix=bt709:in_range=auto:out_range=tv,format=yuv420p",
+        plan.width, plan.height
+    )
+}
+
+fn filter_chain(info: &MediaInfo, plan: &MediaPlan, color: ColorMode) -> String {
+    let mut filters = Vec::new();
+    if plan.deinterlace {
+        filters.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+    }
+    match color {
+        ColorMode::Placebo => {
+            let mut opts = String::new();
+            if plan.scale {
+                opts.push_str(&format!(
+                    "w={}:h={}:downscaler=lanczos:",
+                    plan.width, plan.height
+                ));
+            }
+            opts.push_str("tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p");
+            filters.push(format!("libplacebo={opts}"));
+        }
+        ColorMode::Software if info.hdr => {
+            filters.push("zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:p=bt709:r=tv".into());
+            if plan.scale {
+                filters.push(format!(
+                    "scale={}:{}:flags=lanczos",
+                    plan.width, plan.height
+                ));
+            }
+            filters.push("format=yuv420p".into());
+        }
+        _ => filters.push(scale_filter(plan)),
+    }
+    filters.join(",")
+}
+
+fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
+    let kbps = plan.kbps;
     let mut v: Vec<String> = Vec::new();
     match encoder {
         "h264_nvenc" => {
             v.extend(["-c:v", "h264_nvenc", "-preset", "p5"].map(String::from));
             if kbps > 0 {
                 let b = kbps.to_string();
-                v.extend(["-rc", "vbr", "-b:v"].map(String::from));
-                v.push(format!("{}k", b));
-                v.extend(["-maxrate"].map(String::from));
-                v.push(format!("{}k", b));
-                v.extend(["-bufsize"].map(String::from));
-                v.push(format!("{}k", kbps * 2));
+                v.extend(
+                    ["-rc", "vbr", "-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from),
+                );
+                v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
             } else {
-                v.extend(["-rc", "vbr", "-cq"].map(String::from));
-                v.push((crf_like + 2).to_string());
-                v.extend(["-b:v", "0"].map(String::from));
+                let cq = (plan.crf + 4).to_string();
+                v.extend(["-rc", "vbr", "-cq", cq.as_str(), "-b:v", "0"].map(String::from));
             }
         }
         "h264_qsv" => {
             v.extend(["-c:v", "h264_qsv"].map(String::from));
             if kbps > 0 {
-                v.extend(["-b:v"].map(String::from));
-                v.push(format!("{}k", kbps));
-                v.extend(["-maxrate"].map(String::from));
-                v.push(format!("{}k", kbps));
-                v.extend(["-bufsize"].map(String::from));
-                v.push(format!("{}k", kbps * 2));
+                let b = kbps.to_string();
+                v.extend(["-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from));
+                v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
             } else {
-                v.extend(["-global_quality"].map(String::from));
-                v.push(crf_like.to_string());
+                v.extend(["-global_quality".into(), (plan.crf + 3).to_string()]);
             }
         }
         _ => {
             v.extend(["-c:v", "h264_amf", "-quality", "balanced"].map(String::from));
             if kbps > 0 {
-                v.extend(["-rc", "cbr", "-b:v"].map(String::from));
-                v.push(format!("{}k", kbps));
-                v.extend(["-maxrate"].map(String::from));
-                v.push(format!("{}k", kbps));
-                v.extend(["-bufsize"].map(String::from));
-                v.push(format!("{}k", kbps * 2));
-            } else {
+                let b = kbps.to_string();
                 v.extend(
-                    ["-rc", "cqp", "-qp_i", "22", "-qp_p", "24", "-qp_b", "26"].map(String::from),
+                    ["-rc", "cbr", "-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from),
+                );
+                v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
+            } else {
+                let qi = (plan.crf + 3).to_string();
+                let qp = (plan.crf + 5).to_string();
+                let qb = (plan.crf + 7).to_string();
+                v.extend(
+                    [
+                        "-rc",
+                        "cqp",
+                        "-qp_i",
+                        qi.as_str(),
+                        "-qp_p",
+                        qp.as_str(),
+                        "-qp_b",
+                        qb.as_str(),
+                    ]
+                    .map(String::from),
                 );
             }
         }
     }
-    v.extend(["-profile:v", "high", "-level", level, "-pix_fmt", "yuv420p"].map(String::from));
+    v.extend(
+        [
+            "-profile:v",
+            "high",
+            "-level",
+            plan.level.as_str(),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        .map(String::from),
+    );
     v
 }
 
-fn cpu_codec_args(kbps: u32, crf_like: u32, level: &str, threads: usize) -> Vec<String> {
+fn cpu_codec_args(plan: &MediaPlan, threads: usize) -> Vec<String> {
     let mut v: Vec<String> = vec![
         "-c:v".into(),
         "libx264".into(),
         "-preset".into(),
         "medium".into(),
     ];
-    if kbps > 0 {
-        v.push("-b:v".into());
-        v.push(format!("{}k", kbps));
-        v.push("-maxrate".into());
-        v.push(format!("{}k", (kbps as f64 * 1.2) as u32));
-        v.push("-bufsize".into());
-        v.push(format!("{}k", kbps * 2));
+    if plan.kbps > 0 {
+        v.extend([
+            "-b:v".into(),
+            format!("{}k", plan.kbps),
+            "-maxrate".into(),
+            format!("{}k", plan.kbps.saturating_mul(12) / 10),
+            "-bufsize".into(),
+            format!("{}k", plan.kbps.saturating_mul(2)),
+        ]);
     } else {
-        v.push("-crf".into());
-        v.push(crf_like.to_string());
+        v.extend(["-crf".into(), plan.crf.to_string()]);
     }
-    v.extend(["-profile:v", "high", "-level", level, "-pix_fmt", "yuv420p"].map(String::from));
+    v.extend(
+        [
+            "-profile:v",
+            "high",
+            "-level",
+            plan.level.as_str(),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        .map(String::from),
+    );
     if threads > 0 {
-        v.push("-threads".into());
-        v.push(threads.to_string());
+        v.extend(["-threads".into(), threads.to_string()]);
     }
     v
 }
 
-/// 返回候选命令：GPU 首选 → CPU 回退。
-pub fn build_candidates(
+#[derive(Clone, Copy)]
+pub struct RenderTarget<'a> {
+    pub cpu_threads: usize,
+    pub path: &'a Path,
+}
+
+pub fn build_candidate(
     ffmpeg: &Path,
     info: &MediaInfo,
     opts: &Opts,
     accel: &Accel,
-    output: &Path,
-) -> Vec<Vec<String>> {
-    let res = presets::resolution(&opts.resolution);
-    let target_h = res.height;
-    let mut filters: Vec<String> = Vec::new();
-
-    if info.hdr && opts.resolution != "src" {
-        filters.push(
-            "libplacebo=tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
-                .to_string(),
-        );
+    plan: &MediaPlan,
+    spec: AttemptSpec,
+    target: RenderTarget<'_>,
+) -> Vec<String> {
+    let cpu_threads = target.cpu_threads;
+    let output = target.path;
+    let mut cmd: Vec<String> = vec![
+        ffmpeg.to_string_lossy().into_owned(),
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-loglevel".into(),
+        "info".into(),
+        "-i".into(),
+        info.path.clone(),
+        "-map".into(),
+        format!("0:{}", info.video_stream_index),
+    ];
+    if let Some(ai) = info.audio_stream_index {
+        cmd.push("-map".into());
+        cmd.push(format!("0:{ai}?"));
+    } else if info.has_audio {
+        cmd.push("-map".into());
+        cmd.push("0:a:0?".into());
     }
-    if let Some(scale) = scale_filter(info, target_h) {
-        filters.push(scale);
+    cmd.extend(["-vf".into(), filter_chain(info, plan, spec.color)]);
+    if spec.gpu {
+        cmd.extend(gpu_codec_args(&accel.encoder, plan));
+    } else {
+        cmd.extend(cpu_codec_args(plan, cpu_threads));
     }
-    filters.push("format=yuv420p".into());
-
-    let out_h = if target_h == 0 {
-        info.height.min(1080)
-    } else {
-        target_h
-    };
-    let out_fps = if opts.fps == "src" {
-        info.fps
-    } else {
-        opts.fps.parse::<f64>().unwrap_or(info.fps)
-    };
-    let level = level_for(out_h, out_fps);
-    let kbps = presets::bitrate_kbps(&opts.bitrate, opts.custom_mbps);
-    let crf_like = if out_h >= 1080 { 21 } else { 23 };
-
-    let use_gpu = opts.accel == "gpu" && accel.gpu;
-    let threads = if !use_gpu && opts.parallel > 1 {
-        (accel.cpu_logical / opts.parallel.max(1) as usize).max(2)
-    } else {
-        0
-    };
-
-    let base = |codec: Vec<String>| -> Vec<String> {
-        let mut cmd: Vec<String> = vec![ffmpeg.to_string_lossy().to_string()];
-        cmd.extend(["-hide_banner", "-nostdin", "-y", "-loglevel", "info"].map(String::from));
-        cmd.push("-i".into());
-        cmd.push(info.path.clone());
-        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(String::from));
-        cmd.push("-vf".into());
-        cmd.push(filters.join(","));
-        cmd.extend(codec);
-        if opts.fps != "src" {
-            cmd.extend(["-r".to_string(), opts.fps.clone()]);
-        }
-        cmd.extend(
-            [
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-movflags",
-                "+faststart",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-            ]
-            .map(String::from),
-        );
-        cmd.push(output.to_string_lossy().to_string());
-        cmd
-    };
-
-    let mut out = Vec::new();
-    if use_gpu {
-        out.push(base(gpu_codec_args(&accel.encoder, kbps, crf_like, level)));
+    if opts.fps != "src" {
+        cmd.extend(["-r".into(), opts.fps.clone()]);
     }
-    out.push(base(cpu_codec_args(kbps, crf_like, level, threads)));
-    out
+    cmd.extend(
+        [
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ]
+        .map(String::from),
+    );
+    if let Some(limit) = opts.max_duration_sec {
+        cmd.extend(["-t".into(), format!("{limit:.3}")]);
+    }
+    cmd.push(output.to_string_lossy().into_owned());
+    cmd
 }
 
-pub fn target_path(info: &MediaInfo, opts: &Opts) -> PathBuf {
-    let dir = if opts.outdir.trim().is_empty() {
-        Path::new(&info.path)
+pub fn verify_output(
+    ffprobe: &Path,
+    path: &Path,
+    source: &MediaInfo,
+    plan: &MediaPlan,
+) -> Result<MediaInfo, String> {
+    let out = probe_with_cancel(ffprobe, &path.to_string_lossy(), None)
+        .map_err(|e| format!("输出文件探测失败：{e}"))?;
+    if out.vcodec != "h264" {
+        return Err(format!("输出视频编码不是 H.264：{}", out.vcodec));
+    }
+    if out.pix_fmt != "yuv420p" {
+        return Err(format!("输出像素格式不是 yuv420p：{}", out.pix_fmt));
+    }
+    if out.hdr
+        || out.color_transfer != "bt709"
+        || out.color_primaries != "bt709"
+        || out.color_space != "bt709"
+    {
+        return Err(format!(
+            "输出未转换为 BT.709 SDR：space={} primaries={} transfer={} hdr={}",
+            out.color_space, out.color_primaries, out.color_transfer, out.hdr
+        ));
+    }
+    if out.width != plan.width || out.height != plan.height {
+        return Err(format!(
+            "输出分辨率不符：期望 {}×{}，实际 {}×{}",
+            plan.width, plan.height, out.width, out.height
+        ));
+    }
+    let fps_tol = (plan.out_fps * 0.03).max(0.2);
+    if (out.fps - plan.out_fps).abs() > fps_tol {
+        return Err(format!(
+            "输出帧率不符：期望 {:.3}，实际 {:.3}",
+            plan.out_fps, out.fps
+        ));
+    }
+    let expected_dur = if plan.expected_duration > 0.0 {
+        plan.expected_duration
+    } else {
+        source.duration
+    };
+    if expected_dur > 0.0 && (out.duration - expected_dur).abs() > (expected_dur * 0.05).max(1.0) {
+        return Err(format!(
+            "输出时长异常：期望 {:.2}s，实际 {:.2}s",
+            expected_dur, out.duration
+        ));
+    }
+    if source.has_audio && !out.has_audio {
+        return Err("源文件含音轨，但输出缺少音轨".into());
+    }
+    Ok(out)
+}
+
+fn is_reserved_device(stem: &str) -> bool {
+    let first = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (first.len() == 4
+            && (first.starts_with("COM") || first.starts_with("LPT"))
+            && first[3..].parse::<u8>().is_ok_and(|n| (1..=9).contains(&n)))
+}
+
+pub fn validate_custom_stem(raw: &str) -> Result<String, String> {
+    let mut s = raw;
+    if s.to_ascii_lowercase().ends_with(".mp4") {
+        s = &s[..s.len() - 4];
+    }
+    if s.is_empty() {
+        return Err("文件名不能为空".into());
+    }
+    if s != s.trim() {
+        return Err("文件名首尾不能包含空格".into());
+    }
+    if s.ends_with('.') || s == "." || s == ".." {
+        return Err("文件名不能以句点结尾或等于 . / ..".into());
+    }
+    if s.chars().any(|c| {
+        c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("文件名包含 Windows 非法字符（\\ / : * ? \" < > | 或控制字符）".into());
+    }
+    if is_reserved_device(s) {
+        return Err("文件名使用了 Windows 设备保留名（CON、NUL、COM1、LPT1 等）".into());
+    }
+    let utf16_len = s.encode_utf16().count();
+    if utf16_len > 180 {
+        return Err(format!(
+            "文件名过长（{utf16_len} 个 UTF-16 单元，最多 180）"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+pub fn sanitize_auto_stem(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut trimmed = cleaned.trim().trim_end_matches('.').to_string();
+    if is_reserved_device(&trimmed) {
+        trimmed = format!("video_{trimmed}");
+    }
+    if trimmed.is_empty() {
+        trimmed = "video".into();
+    }
+    let mut out: String = trimmed.chars().take(60).collect();
+    while out.encode_utf16().count() > 120 {
+        out.pop();
+    }
+    if out.trim_end_matches('.').is_empty() {
+        "video".into()
+    } else {
+        out.trim_end_matches('.').to_string()
+    }
+}
+
+pub fn output_dir_for(source_path: &str, opts: &Opts) -> PathBuf {
+    if !opts.outdir.trim().is_empty() {
+        PathBuf::from(opts.outdir.trim())
+    } else {
+        Path::new(source_path)
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf()
-    } else {
-        PathBuf::from(&opts.outdir)
-    };
-    let res = presets::resolution(&opts.resolution);
-    let mut stamp = String::new();
-    if opts.bitrate != "auto" {
-        let rate = if opts.bitrate == "custom" {
-            format!("{}", opts.custom_mbps)
-        } else {
-            opts.bitrate.clone()
-        };
-        stamp = format!("_{}k", rate);
-    }
-    let fps_tag = if opts.fps == "src" {
-        String::new()
-    } else {
-        format!("_{}fps", opts.fps)
-    };
-    let stem = sanitize(
-        Path::new(&info.name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "video".into()),
-    );
-    let name = format!("{}_{}{}{}.mp4", stem, res.tag, stamp, fps_tag);
-    let mut candidate = dir.join(&name);
-    let mut n = 1;
-    while candidate.exists() {
-        candidate = dir.join(format!(
-            "{}_{}{}{}_{}.mp4",
-            stem, res.tag, stamp, fps_tag, n
-        ));
-        n += 1;
-    }
-    candidate
-}
-
-fn sanitize(input: String) -> String {
-    let cleaned: String = input
-        .chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            other => other,
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "video".into()
-    } else {
-        trimmed.chars().take(60).collect()
     }
 }
 
-/// 从 ffmpeg 日志里抓实际编码器，例如 `Stream #0:0 -> #0:0 (hevc (native) -> h264 (h264_amf))`。
+pub fn default_auto_stem(info: &MediaInfo, plan: &MediaPlan, opts: &Opts) -> String {
+    let raw_base = Path::new(&info.name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    let base = sanitize_auto_stem(&raw_base);
+    let mut stem = format!("{}_{}p", base, plan.height);
+    if plan.kbps > 0 {
+        stem.push_str(&format!("_{}k", plan.kbps));
+    }
+    if opts.fps != "src" {
+        stem.push_str(&format!("_{}fps", opts.fps));
+    }
+    stem
+}
+
+pub fn filename_from_stem(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.mp4"))
+}
+
+pub fn parse_encoder_line(line: &str) -> Option<String> {
+    let pos = line.find("-> h264")?;
+    let rest = line[pos + "-> h264".len()..].trim_start();
+    let inner = rest.strip_prefix('(')?;
+    let end = inner.find(')')?;
+    let name = inner[..end].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 pub fn parse_encoder(stderr: &str) -> Option<String> {
-    const MARK: &str = "-> h264";
-    for line in stderr.lines() {
-        let Some(pos) = line.find(MARK) else { continue };
-        let rest = line[pos + MARK.len()..].trim_start();
-        let Some(inner) = rest.strip_prefix('(') else {
-            continue;
-        };
-        let Some(end) = inner.find(')') else { continue };
-        let name = inner[..end].trim();
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-    None
+    stderr.lines().find_map(parse_encoder_line)
 }
 
 pub fn parse_out_time(line: &str) -> Option<f64> {
-    let value = line.strip_prefix("out_time=")?;
+    if let Some(v) = line.trim().strip_prefix("out_time_us=") {
+        if let Ok(us) = v.parse::<u64>() {
+            return Some(us as f64 / 1_000_000.0);
+        }
+    }
+    let value = line.trim().strip_prefix("out_time=")?;
     let parts: Vec<&str> = value.trim().split(':').collect();
     if parts.len() != 3 {
         return None;
@@ -496,18 +1082,265 @@ pub fn parse_out_time(line: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + s)
 }
 
-pub fn last_error_line(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with("frame=") && !l.starts_with("size="))
-        .collect();
-    lines
+pub fn summarize_stderr(stderr: &str) -> String {
+    let mut root_lines = Vec::new();
+    let mut other_errors = Vec::new();
+    for raw in stderr.lines() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with("frame=") || l.starts_with("size=") {
+            continue;
+        }
+        let low = l.to_ascii_lowercase();
+        let is_root = [
+            "vk_error",
+            "incompatible_driver",
+            "no space left",
+            "permission denied",
+            "invalid data found",
+            "unknown encoder",
+            "device creation failed",
+            "cannot init",
+            "failed creating",
+            "failed initializing vulkan",
+            "function not implemented",
+            "access is denied",
+        ]
         .iter()
-        .rev()
+        .any(|k| low.contains(k));
+        if is_root {
+            root_lines.push(l.to_string());
+        } else if (low.contains("error") || low.contains("failed"))
+            && !low.contains("error opening output")
+            && !low.contains("conversion failed")
+        {
+            other_errors.push(l.to_string());
+        }
+    }
+    let mut chosen: Vec<String> = Vec::new();
+    for line in root_lines
+        .into_iter()
+        .take(2)
+        .chain(other_errors.into_iter().rev().take(2))
+    {
+        if !chosen.contains(&line) {
+            chosen.push(line);
+        }
+    }
+    if chosen.is_empty() {
+        return stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("无详细错误输出")
+            .chars()
+            .take(400)
+            .collect();
+    }
+    chosen
+        .into_iter()
         .take(3)
-        .rev()
-        .cloned()
         .collect::<Vec<_>>()
         .join(" | ")
+        .chars()
+        .take(900)
+        .collect()
+}
+
+pub fn last_error_line(stderr: &str) -> String {
+    summarize_stderr(stderr)
+}
+
+pub fn classify_failure(stderr: &str, _code: i32, timed_out: bool) -> FailureKind {
+    let low = stderr.to_ascii_lowercase();
+    if timed_out {
+        return FailureKind::Timeout;
+    }
+    let input_output_markers = [
+        "no space left",
+        "permission denied",
+        "access is denied",
+        "invalid data found when processing input",
+        "moov atom not found",
+        "error opening input",
+        "no such file or directory",
+        "read-only file system",
+        "disk quota exceeded",
+        "input/output error",
+    ];
+    if input_output_markers.iter().any(|m| low.contains(m)) {
+        return FailureKind::InputOrOutput;
+    }
+    let filter_markers = [
+        "error initializing filters",
+        "failed initializing vulkan",
+        "failed creating vulkan",
+        "vk_error",
+        "incompatible_driver",
+        "error reinitializing filters",
+        "impossible to convert between the formats",
+        "device creation failed",
+        "failed creating instance",
+        "function not implemented",
+    ];
+    if filter_markers.iter().any(|m| low.contains(m)) {
+        return FailureKind::Filter;
+    }
+    FailureKind::Verify
+}
+
+pub fn adaptive_parallel(hdr_count: usize, sdr_count: usize, gpu: bool, logical: usize) -> usize {
+    if gpu {
+        if hdr_count > 0 && hdr_count >= sdr_count {
+            2
+        } else {
+            3
+        }
+    } else if logical >= 12 {
+        4
+    } else if logical >= 8 {
+        3
+    } else {
+        (logical / 2).clamp(1, 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_info() -> MediaInfo {
+        MediaInfo {
+            path: "D:/in/a.mkv".into(),
+            name: "a.mkv".into(),
+            size: 1000.0,
+            duration: 60.0,
+            width: 3840,
+            height: 2160,
+            fps: 24.0,
+            vcodec: "hevc".into(),
+            pix_fmt: "yuv420p10le".into(),
+            hdr: true,
+            acodec: "aac".into(),
+            channels: 2,
+            has_audio: true,
+            rotation: 0,
+            field_order: "progressive".into(),
+            color_space: "bt2020nc".into(),
+            color_primaries: "bt2020".into(),
+            color_transfer: "smpte2084".into(),
+            color_range: "tv".into(),
+            video_bitrate: 30_000_000.0,
+            video_stream_index: 0,
+            audio_stream_index: Some(1),
+        }
+    }
+
+    #[test]
+    fn levels_match_macroblock_table() {
+        assert_eq!(level_for(1280, 720, 30.0, 6000).unwrap(), "3.1");
+        assert_eq!(level_for(1920, 1080, 30.0, 6000).unwrap(), "4.0");
+        assert_eq!(level_for(1920, 1080, 60.0, 60_000).unwrap(), "4.2");
+        assert_eq!(level_for(3840, 2160, 24.0, 0).unwrap(), "5.1");
+        assert_eq!(level_for(1920, 1080, 30.0, 48_000).unwrap(), "4.2");
+    }
+
+    #[test]
+    fn hdr_src_still_tonemaps_and_does_not_cap_width() {
+        let mut info = sample_info();
+        info.width = 1920;
+        info.height = 1080;
+        let opts = Opts {
+            resolution: "src".into(),
+            ..Default::default()
+        };
+        let plan = build_plan(&info, &opts).unwrap();
+        assert_eq!((plan.width, plan.height), (1920, 1080));
+        let spec = initial_attempt(&info, &opts);
+        assert_eq!(spec.color, ColorMode::Placebo);
+        let args = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &plan,
+            spec,
+            RenderTarget {
+                cpu_threads: 8,
+                path: Path::new("out.mp4"),
+            },
+        );
+        let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
+        assert!(args[vf_pos + 1].contains("libplacebo"));
+        assert!(!args[vf_pos + 1].contains("scale="));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-color_trc" && w[1] == "bt709"));
+    }
+
+    #[test]
+    fn out_time_parses_both_microseconds_and_hms() {
+        assert_eq!(parse_out_time("out_time_us=1500000"), Some(1.5));
+        assert!((parse_out_time("out_time=01:02:03.5").unwrap() - 3723.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn custom_stem_validation_blocks_traversal_and_windows_names() {
+        for bad in [
+            "",
+            " ../x",
+            "..",
+            "a/b",
+            "a\\b",
+            "a<b",
+            "CON",
+            "LPT1",
+            "name. ",
+            "bad\nname",
+        ] {
+            assert!(validate_custom_stem(bad).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(validate_custom_stem("电影 01.mp4").unwrap(), "电影 01");
+    }
+
+    #[test]
+    fn retry_policy_separates_filter_encoder_and_disk_errors() {
+        let opts = Opts {
+            accel: "gpu".into(),
+            libplacebo: true,
+            zscale: true,
+            tonemap: true,
+            ..Default::default()
+        };
+        let info = sample_info();
+        let first = initial_attempt(&info, &opts);
+        let second = next_attempt(first, FailureKind::Filter, &opts, &[first]).unwrap();
+        assert_eq!(
+            second,
+            AttemptSpec {
+                gpu: true,
+                color: ColorMode::Software
+            }
+        );
+        assert!(next_attempt(second, FailureKind::Filter, &opts, &[first, second]).is_none());
+
+        let cpu = next_attempt(first, FailureKind::Encoder, &opts, &[first]).unwrap();
+        assert!(!cpu.gpu);
+        assert!(next_attempt(cpu, FailureKind::Encoder, &opts, &[first, cpu]).is_none());
+        assert!(next_attempt(first, FailureKind::InputOrOutput, &opts, &[first]).is_none());
+    }
+
+    #[test]
+    fn vulkan_root_cause_is_kept_in_summary() {
+        let stderr = "[libplacebo] Failed creating instance: VK_ERROR_INCOMPATIBLE_DRIVER\n\
+                      [libplacebo] Failed initializing vulkan instance\n\
+                      [AVFilterGraph] Error initializing filters\n\
+                      Error opening output file out.mp4.\nError opening output files: Generic error\n";
+        let summary = summarize_stderr(stderr);
+        assert!(
+            summary.contains("VK_ERROR_INCOMPATIBLE_DRIVER"),
+            "{summary}"
+        );
+        assert_eq!(classify_failure(stderr, 1, false), FailureKind::Filter);
+    }
 }

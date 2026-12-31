@@ -1,33 +1,50 @@
-//! 任务调度：并发执行、进度聚合、取消、状态快照。
+//! 批次状态机、输出原子预留、并发调度、取消、进度与状态快照。
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
-use crate::ffmpeg::{self, Accel, MediaInfo, Opts};
+use crate::estimate::{self, EstimateItem, FAT32_SAFE_BYTES};
+use crate::ffmpeg::{self, Accel, ColorMode, FailureKind, MediaInfo, MediaPlan, Opts};
 use crate::presets;
+use crate::proc::{run_process, JobGroup, LineCallback, ProcessConfig};
 
-#[derive(Serialize, Clone)]
+static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+static WRITE_TEST_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_LOGS: usize = 800;
+const MAX_BATCH_FILES: usize = 5000;
+
+#[derive(Serialize, Clone, Debug)]
 pub struct JobState {
     pub index: usize,
+    pub file_id: String,
+    /// 当前最终输出文件名（前端直接编辑此名称主体）。
     pub name: String,
+    pub source_name: String,
     pub percent: f64,
-    pub state: String, // queued | running | done | failed | stopped
+    pub state: String, // probing | queued | running | done | failed | stopped
+    pub stage: String,
     pub encoder: Option<String>,
     pub fallback: bool,
+    pub color_fallback: bool,
+    pub error: Option<String>,
+    pub output_path: Option<String>,
+    pub custom_name: Option<String>,
+    pub duration: f64,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Clone, Debug)]
 pub struct EngineState {
     pub running: bool,
     pub cancel: bool,
+    pub phase: String, // idle | probing | running | canceling
+    pub batch_id: u64,
     pub index: usize,
     pub total: usize,
     pub percent: f64,
@@ -36,36 +53,114 @@ pub struct EngineState {
     pub jobs: Vec<JobState>,
     pub outputs: Vec<MediaInfo>,
     pub parallel: u8,
+    pub parallel_auto: bool,
+    pub revision: u64,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            cancel: false,
+            phase: "idle".into(),
+            batch_id: 0,
+            index: 0,
+            total: 0,
+            percent: 0.0,
+            status: "待开始".into(),
+            logs: Vec::new(),
+            jobs: Vec::new(),
+            outputs: Vec::new(),
+            parallel: 2,
+            parallel_auto: true,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProbeCacheEntry {
+    size: u64,
+    modified: Option<SystemTime>,
+    info: MediaInfo,
+}
+
+struct BatchContext {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    job: Arc<JobGroup>,
+}
+
+impl BatchContext {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
 }
 
 pub struct App {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    pub accel: Arc<Accel>,
+    accel: RwLock<Accel>,
+    accel_pending: AtomicBool,
+    pub features: ffmpeg::Features,
     pub state: Mutex<EngineState>,
-    pub procs: Mutex<HashMap<usize, Child>>,
+    batch: Mutex<Option<Arc<BatchContext>>>,
+    reservations: Mutex<Option<Arc<Mutex<ReservationTable>>>>,
+    probe_cache: Mutex<HashMap<String, ProbeCacheEntry>>,
 }
 
 pub type Shared = Arc<App>;
 
 impl App {
     pub fn new(ffmpeg: PathBuf, ffprobe: PathBuf, accel: Accel) -> Shared {
-        Arc::new(App {
+        let features = ffmpeg::detect_features(&ffmpeg);
+        Self::with_features(ffmpeg, ffprobe, accel, features)
+    }
+
+    pub fn with_features(
+        ffmpeg: PathBuf,
+        ffprobe: PathBuf,
+        accel: Accel,
+        features: ffmpeg::Features,
+    ) -> Shared {
+        Arc::new(Self {
             ffmpeg,
             ffprobe,
-            accel: Arc::new(accel),
+            accel: RwLock::new(accel),
+            accel_pending: AtomicBool::new(false),
+            features,
             state: Mutex::new(EngineState::default()),
-            procs: Mutex::new(HashMap::new()),
+            batch: Mutex::new(None),
+            reservations: Mutex::new(None),
+            probe_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn push_log(st: &mut EngineState, message: impl Into<String>) {
+        st.logs.push(message.into());
+        if st.logs.len() > MAX_LOGS {
+            let drop_n = st.logs.len() - MAX_LOGS;
+            st.logs.drain(0..drop_n);
+        }
+        st.revision = st.revision.wrapping_add(1);
     }
 
     pub fn log(&self, message: impl Into<String>) {
         let mut st = self.state.lock().unwrap();
-        st.logs.push(message.into());
-        if st.logs.len() > 800 {
-            let drop_n = st.logs.len() - 800;
-            st.logs.drain(0..drop_n);
-        }
+        Self::push_log(&mut st, message);
+    }
+
+    pub fn accel_snapshot(&self) -> Accel {
+        self.accel.read().unwrap().clone()
+    }
+
+    pub fn set_accel(&self, accel: Accel) {
+        *self.accel.write().unwrap() = accel;
+        self.accel_pending.store(false, Ordering::SeqCst);
+    }
+
+    pub fn mark_accel_pending(&self) {
+        self.accel_pending.store(true, Ordering::SeqCst);
     }
 
     pub fn snapshot(&self) -> Value {
@@ -78,382 +173,1758 @@ impl App {
             "ok": true,
             "ffmpeg": self.ffmpeg.to_string_lossy(),
             "ffprobe": self.ffprobe.to_string_lossy(),
-            "accel": self.accel.as_ref(),
+            "accel": self.accel_snapshot(),
+            "accelPending": self.accel_pending.load(Ordering::SeqCst),
+            "features": self.features,
+            "presets": presets::ui_config(),
             "appVersion": crate::APP_VERSION,
+            "fat32SafeBytes": FAT32_SAFE_BYTES,
+            "externalOverrideEnv": "TVVIDEOPRO_EXTERNAL_FFMPEG_DIR",
         })
     }
 
-    pub fn analyze(&self, paths: Vec<String>) -> Value {
-        let mut items: Vec<MediaInfo> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-        for path in paths {
-            let p = PathBuf::from(&path);
-            if p.is_dir() {
-                if let Ok(entries) = fs::read_dir(&p) {
-                    let mut files: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|c| c.is_file() && has_video_ext(c))
-                        .collect();
-                    files.sort();
-                    for f in files {
-                        match ffmpeg::probe(&self.ffprobe, &f.to_string_lossy()) {
-                            Ok(info) => items.push(info),
-                            Err(e) => errors.push(e),
-                        }
+    fn probe_one_cached(
+        &self,
+        path: &str,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<MediaInfo, String> {
+        if let Some(c) = &cancel {
+            if c.load(Ordering::SeqCst) {
+                return Err("探测已取消".into());
+            }
+        }
+        let p = Path::new(path);
+        let md = fs::metadata(p).map_err(|e| format!("文件不存在或无法访问（{path}）：{e}"))?;
+        if !md.is_file() {
+            return Err(format!("不是本地常规文件：{path}"));
+        }
+        let canonical_key = fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase();
+        let size = md.len();
+        let modified = md.modified().ok();
+        if let Some(entry) = self.probe_cache.lock().unwrap().get(&canonical_key) {
+            if entry.size == size && entry.modified == modified {
+                return Ok(entry.info.clone());
+            }
+        }
+        let info = ffmpeg::probe_with_cancel(&self.ffprobe, path, cancel)?;
+        self.probe_cache.lock().unwrap().insert(
+            canonical_key,
+            ProbeCacheEntry {
+                size,
+                modified,
+                info: info.clone(),
+            },
+        );
+        Ok(info)
+    }
+
+    fn probe_batch(
+        &self,
+        paths: &[String],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Vec<Result<MediaInfo, String>> {
+        let n = paths.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let slots: Vec<Mutex<Option<Result<MediaInfo, String>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let workers = 4.min(n);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        break;
                     }
+                    let idx = next.fetch_add(1, Ordering::SeqCst);
+                    if idx >= n {
+                        break;
+                    }
+                    let r = self.probe_one_cached(&paths[idx], cancel.clone());
+                    *slots[idx].lock().unwrap() = Some(r);
+                });
+            }
+        });
+        let mut out = Vec::with_capacity(n);
+        for (i, slot) in slots.into_iter().enumerate() {
+            let value = slot.into_inner().unwrap().unwrap_or_else(|| {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    Err("探测已取消".into())
+                } else {
+                    Err(format!("未完成媒体探测：{}", paths[i]))
                 }
-            } else if p.is_file() {
-                match ffmpeg::probe(&self.ffprobe, &path) {
-                    Ok(info) => items.push(info),
-                    Err(e) => errors.push(e),
-                }
+            });
+            out.push(value);
+        }
+        out
+    }
+
+    pub fn analyze(&self, paths: Vec<String>) -> Value {
+        let (files, mut errors) = expand_input_paths(paths);
+        let results = self.probe_batch(&files, None);
+        let mut items = Vec::new();
+        for r in results {
+            match r {
+                Ok(info) => items.push(info),
+                Err(e) => errors.push(e),
             }
         }
         json!({ "items": items, "errors": errors })
     }
 
     pub fn cancel(&self) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.cancel = true;
-            st.status = "正在停止…".into();
+        let batch = self.batch.lock().unwrap().clone();
+        if let Some(b) = batch {
+            b.cancel.store(true, Ordering::SeqCst);
         }
-        let mut procs = self.procs.lock().unwrap();
-        for child in procs.values_mut() {
-            let _ = child.kill();
+        let mut st = self.state.lock().unwrap();
+        if st.running {
+            st.cancel = true;
+            st.phase = "canceling".into();
+            st.status = "正在停止…".into();
+            st.revision = st.revision.wrapping_add(1);
         }
     }
 
-    fn finish(&self) {
+    fn set_job_encoder_if_running(&self, idx: usize, encoder: String) {
         let mut st = self.state.lock().unwrap();
-        st.running = false;
-        let failed = st.jobs.iter().filter(|j| j.state == "failed").count();
-        let done = st
-            .jobs
-            .iter()
-            .filter(|j| matches!(j.state.as_str(), "done" | "failed" | "stopped"))
-            .count();
-        st.index = done;
-        if st.cancel {
-            st.status = "已停止".into();
-        } else if failed > 0 {
-            st.status = format!("完成（{} 个失败）", failed);
-        } else {
-            st.status = "全部完成".into();
-            st.percent = 100.0;
+        if let Some(job) = st.jobs.get_mut(idx) {
+            if job.state == "running" {
+                job.encoder = Some(encoder);
+                st.revision = st.revision.wrapping_add(1);
+            }
         }
     }
+
+    fn set_job_stage(&self, idx: usize, stage: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = st.jobs.get_mut(idx) {
+            job.stage = stage.to_string();
+            st.revision = st.revision.wrapping_add(1);
+        }
+    }
+
+    fn update_job_progress(&self, idx: usize, seconds: f64, cap: f64) {
+        let mut st = self.state.lock().unwrap();
+        let mut changed = false;
+        if let Some(job) = st.jobs.get_mut(idx) {
+            if job.state == "running" && job.duration > 0.0 {
+                let pct = (seconds / job.duration * 100.0).clamp(0.0, cap);
+                if pct > job.percent {
+                    job.percent = pct;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            recompute_progress(&mut st);
+            st.revision = st.revision.wrapping_add(1);
+        }
+    }
+
+    fn mark_job_failed(&self, idx: usize, reason: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = st.jobs.get_mut(idx) {
+            let source_name = job.source_name.clone();
+            job.state = "failed".into();
+            job.stage = "失败".into();
+            job.error = Some(reason.clone());
+            Self::push_log(&mut st, format!("失败：{source_name} — {reason}"));
+            recompute_progress(&mut st);
+            st.index = terminal_count(&st);
+        }
+    }
+
+    pub fn rename_output(&self, job_id: &str, raw_name: &str) -> Result<Value, String> {
+        let stem = ffmpeg::validate_custom_stem(raw_name)?;
+        let mut st = self.state.lock().unwrap();
+        let idx = find_job_index(&st, job_id).ok_or("找不到要修改的文件任务")?;
+        if st.jobs[idx].state != "probing" && st.jobs[idx].state != "queued" {
+            return Err("该任务已开始或已结束，文件名已锁定".into());
+        }
+
+        let res_guard = self.reservations.lock().unwrap();
+        let name = if let Some(table_arc) = res_guard.as_ref() {
+            let mut table = table_arc.lock().unwrap();
+            let changed = table.rename(idx, &stem)?;
+            let mut result_name = String::new();
+            for (j, path) in changed {
+                if let Some(job) = st.jobs.get_mut(j) {
+                    if j == idx {
+                        job.custom_name = Some(stem.clone());
+                    }
+                    job.name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    job.output_path = Some(path.to_string_lossy().into_owned());
+                    if j == idx {
+                        result_name = job.name.clone();
+                    }
+                }
+            }
+            result_name
+        } else {
+            // 探测阶段尚未建预留表：检查与其它进行中的显式自定义名称不冲突。
+            let new_path = planned_target_for_custom(&st.jobs[idx].output_path, &stem);
+            let key = path_key(&new_path);
+            for (j, other) in st.jobs.iter().enumerate() {
+                if j != idx
+                    && other.custom_name.is_some()
+                    && matches!(other.state.as_str(), "probing" | "queued")
+                {
+                    let other_path = planned_target_for_custom(
+                        &other.output_path,
+                        other.custom_name.as_deref().unwrap_or(""),
+                    );
+                    if path_key(&other_path) == key {
+                        return Err(format!("与第 {} 个文件的自定义输出名重复", j + 1));
+                    }
+                }
+            }
+            st.jobs[idx].custom_name = Some(stem.clone());
+            st.jobs[idx].name = format!("{stem}.mp4");
+            st.jobs[idx].output_path = Some(new_path.to_string_lossy().into_owned());
+            st.jobs[idx].name.clone()
+        };
+        st.revision = st.revision.wrapping_add(1);
+        Ok(json!({"ok": true, "name": name, "path": st.jobs[idx].output_path}))
+    }
+
+    fn finish(&self, batch_id: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.batch_id != batch_id {
+            return;
+        }
+        let cancelled = st.cancel;
+        for job in &mut st.jobs {
+            if matches!(job.state.as_str(), "probing" | "queued" | "running") {
+                job.state = if cancelled {
+                    "stopped".into()
+                } else {
+                    "failed".into()
+                };
+                job.stage = if cancelled {
+                    "已停止".into()
+                } else {
+                    "异常中断".into()
+                };
+                if job.error.is_none() && !cancelled {
+                    job.error = Some("工作线程未正常结束".into());
+                }
+            }
+        }
+        st.running = false;
+        st.phase = "idle".into();
+        let done = st.jobs.iter().filter(|j| j.state == "done").count();
+        let failed = st.jobs.iter().filter(|j| j.state == "failed").count();
+        st.index = terminal_count(&st);
+        if st.cancel {
+            st.status = format!(
+                "已停止（{done} 个已完成，{} 个未完成）",
+                st.total.saturating_sub(done)
+            );
+        } else if failed > 0 {
+            st.status = format!("完成（{done} 个完成，{failed} 个失败）");
+        } else {
+            st.status = "全部完成".into();
+        }
+        recompute_progress(&mut st);
+        st.revision = st.revision.wrapping_add(1);
+        drop(st);
+
+        {
+            let mut b = self.batch.lock().unwrap();
+            if b.as_ref().is_some_and(|ctx| ctx.id == batch_id) {
+                *b = None;
+            }
+        }
+        *self.reservations.lock().unwrap() = None;
+    }
+}
+
+fn find_job_index(st: &EngineState, job_id: &str) -> Option<usize> {
+    st.jobs
+        .iter()
+        .position(|j| j.file_id == job_id)
+        .or_else(|| job_id.parse::<usize>().ok().filter(|i| *i < st.jobs.len()))
+}
+
+fn planned_target_for_custom(old_output: &Option<String>, stem: &str) -> PathBuf {
+    let dir = old_output
+        .as_deref()
+        .and_then(|p| Path::new(p).parent())
+        .unwrap_or_else(|| Path::new("."));
+    ffmpeg::filename_from_stem(dir, stem)
+}
+
+fn terminal_count(st: &EngineState) -> usize {
+    st.jobs
+        .iter()
+        .filter(|j| matches!(j.state.as_str(), "done" | "failed" | "stopped"))
+        .count()
+}
+
+fn recompute_progress(st: &mut EngineState) {
+    let mut sum = 0.0;
+    let mut weight_sum = 0.0;
+    for j in &st.jobs {
+        let w = if j.duration.is_finite() && j.duration > 0.0 {
+            j.duration
+        } else {
+            0.0
+        };
+        sum += j.percent.clamp(0.0, 100.0) * w;
+        weight_sum += w;
+    }
+    st.percent = if weight_sum > 0.0 {
+        sum / weight_sum
+    } else {
+        0.0
+    };
 }
 
 fn has_video_ext(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "mp4", "mkv", "avi", "mov", "ts", "m2ts", "m4v", "wmv", "flv", "rmvb", "webm", "mpg",
-        "mpeg", "mts",
+        "mpeg", "mts", "vob", "3gp", "asf", "rm", "m2v", "divx", "ogv",
     ];
     path.extension()
-        .map(|e| {
-            let lower = e.to_string_lossy().to_lowercase();
-            EXTS.contains(&lower.as_str())
-        })
+        .map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
         .unwrap_or(false)
 }
 
-pub fn start(app: &Shared, payload: &Value) -> Value {
-    {
-        let st = app.state.lock().unwrap();
-        if st.running {
-            return json!({"ok": false, "error": "已有任务在运行"});
+fn canonical_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn expand_input_paths(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let p = PathBuf::from(&raw);
+        if p.is_dir() {
+            match fs::read_dir(&p) {
+                Ok(entries) => {
+                    let mut children: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|c| c.is_file() && has_video_ext(c))
+                        .collect();
+                    children.sort();
+                    for f in children {
+                        if seen.insert(canonical_key(&f)) {
+                            files.push(f.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("无法读取文件夹 {raw}：{e}")),
+            }
+        } else if p.is_file() {
+            if seen.insert(canonical_key(&p)) {
+                files.push(p.to_string_lossy().into_owned());
+            }
+        } else {
+            errors.push(format!("路径不存在或不是常规文件：{raw}"));
         }
     }
+    (files, errors)
+}
 
-    let files: Vec<String> = payload["files"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if files.is_empty() {
-        return json!({"ok": false, "error": "请先添加文件"});
+#[derive(Clone, Debug)]
+struct InputSpec {
+    file_id: String,
+    path: String,
+    custom_stem: Option<String>,
+}
+
+fn parse_inputs(payload: &Value) -> Result<Vec<InputSpec>, String> {
+    let mut out = Vec::new();
+    let mut ids = HashSet::new();
+    if let Some(items) = payload["items"].as_array() {
+        for (i, item) in items.iter().enumerate() {
+            let path = item["path"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("第 {} 项缺少文件路径", i + 1))?;
+            let file_id = item["id"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| i.to_string());
+            if !ids.insert(file_id.clone()) {
+                return Err(format!("输入项标识重复：{file_id}"));
+            }
+            let custom_stem = match item.get("customName") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("customName 必须是字符串或 null")?;
+                    Some(
+                        ffmpeg::validate_custom_stem(s)
+                            .map_err(|e| format!("文件 {} 的名称无效：{e}", i + 1))?,
+                    )
+                }
+            };
+            out.push(InputSpec {
+                file_id,
+                path: path.to_string(),
+                custom_stem,
+            });
+        }
+    } else if let Some(files) = payload["files"].as_array() {
+        for (i, item) in files.iter().enumerate() {
+            let path = item
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("files 中必须全部是文件路径字符串")?;
+            out.push(InputSpec {
+                file_id: i.to_string(),
+                path: path.to_string(),
+                custom_stem: None,
+            });
+        }
+    } else {
+        return Err("缺少文件列表".into());
+    }
+    if out.is_empty() {
+        return Err("请先添加文件".into());
+    }
+    if out.len() > MAX_BATCH_FILES {
+        return Err(format!("单批文件数不能超过 {MAX_BATCH_FILES}"));
+    }
+    Ok(out)
+}
+
+fn absolute_dir(dir: PathBuf) -> PathBuf {
+    if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir().map(|c| c.join(&dir)).unwrap_or(dir)
+    }
+}
+
+fn output_dir_for_source(source: &str, opts: &Opts) -> PathBuf {
+    absolute_dir(ffmpeg::output_dir_for(source, opts))
+}
+
+fn ensure_dir_writable(dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建输出目录 {}：{e}", dir.display()))?;
+    let seq = WRITE_TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let probe_file = dir.join(format!(".tvp-write-test-{}-{seq}.tmp", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_file)
+            .map_err(|e| format!("输出目录不可写 {}：{e}", dir.display()))?;
+        f.write_all(b"ok")
+            .map_err(|e| format!("输出目录写入测试失败 {}：{e}", dir.display()))?;
+    }
+    fs::remove_file(&probe_file).map_err(|e| format!("无法清理写入测试文件：{e}"))?;
+    Ok(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+struct ReservationEntry {
+    target: PathBuf,
+    custom: bool,
+    base_stem: String,
+    dir: PathBuf,
+}
+
+struct ReservationTable {
+    entries: BTreeMap<usize, ReservationEntry>,
+}
+
+impl ReservationTable {
+    fn allocate(items: Vec<(usize, PathBuf, String, Option<String>)>) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut used = HashSet::new();
+        // 先为显式自定义名称预留（自定义优先于自动名）。
+        for (idx, dir, _, custom) in &items {
+            if let Some(stem) = custom {
+                let path = unique_target(dir, stem, &used, true);
+                used.insert(path_key(&path));
+                entries.insert(
+                    *idx,
+                    ReservationEntry {
+                        target: path,
+                        custom: true,
+                        base_stem: stem.clone(),
+                        dir: dir.clone(),
+                    },
+                );
+            }
+        }
+        for (idx, dir, base, custom) in items {
+            if custom.is_some() {
+                continue;
+            }
+            let path = unique_target(&dir, &base, &used, true);
+            used.insert(path_key(&path));
+            entries.insert(
+                idx,
+                ReservationEntry {
+                    target: path,
+                    custom: false,
+                    base_stem: base,
+                    dir,
+                },
+            );
+        }
+        Self { entries }
     }
 
-    let mut opts = Opts {
-        resolution: payload["resolution"].as_str().unwrap_or("1080").to_string(),
-        bitrate: payload["bitrate"].as_str().unwrap_or("auto").to_string(),
-        custom_mbps: payload["customMbps"].as_f64().unwrap_or(5.0),
-        fps: payload["fps"].as_str().unwrap_or("src").to_string(),
-        accel: payload["accel"].as_str().unwrap_or("cpu").to_string(),
-        parallel: payload["parallel"].as_u64().unwrap_or(2).clamp(1, 4) as u8,
-        outdir: payload["outdir"].as_str().unwrap_or("").to_string(),
+    /// 自定义改名原子迁移：显式自定义名优先，冲突的自动名重新分配序号；显式名之间冲突则报错不修改。
+    fn rename(&mut self, idx: usize, new_stem: &str) -> Result<Vec<(usize, PathBuf)>, String> {
+        let entry = self.entries.get(&idx).ok_or("该任务没有可用的输出预留")?;
+        let dir = entry.dir.clone();
+        let raw_desired = ffmpeg::filename_from_stem(&dir, new_stem);
+        let raw_key = path_key(&raw_desired);
+
+        for (other_i, other) in &self.entries {
+            if *other_i != idx && other.custom && path_key(&other.target) == raw_key {
+                return Err(format!(
+                    "与另一个自定义文件名冲突（任务序号 {}），请修改或换一个名字",
+                    other_i + 1
+                ));
+            }
+        }
+
+        // 只有当前占用了该精确名字的自动任务需要让位；其余名称交给 unique_target 避让。
+        let mut moving: HashSet<usize> = [idx].into_iter().collect();
+        for (other_i, other) in &self.entries {
+            if *other_i != idx && !other.custom && path_key(&other.target) == raw_key {
+                moving.insert(*other_i);
+            }
+        }
+        let reserved: HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|(i, _)| !moving.contains(i))
+            .map(|(_, e)| path_key(&e.target))
+            .collect();
+        let desired = unique_target(&dir, new_stem, &reserved, true);
+
+        let mut changes = vec![(idx, desired.clone())];
+        let mut reserved: HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|(i, _)| !moving.contains(i))
+            .map(|(_, e)| path_key(&e.target))
+            .chain(std::iter::once(path_key(&desired)))
+            .collect();
+        let mut auto_to_move: Vec<usize> = moving.into_iter().filter(|i| *i != idx).collect();
+        auto_to_move.sort_unstable();
+        for other_i in auto_to_move {
+            let e = &self.entries[&other_i];
+            let path = unique_target(&e.dir, &e.base_stem, &reserved, true);
+            reserved.insert(path_key(&path));
+            changes.push((other_i, path));
+        }
+        for (i, path) in &changes {
+            if let Some(e) = self.entries.get_mut(i) {
+                e.target = path.clone();
+                if *i == idx {
+                    e.custom = true;
+                    e.base_stem = new_stem.to_string();
+                }
+            }
+        }
+        changes.sort_by_key(|(i, _)| *i);
+        Ok(changes)
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let normalized = match path.parent() {
+        Some(parent) if parent.exists() => fs::canonicalize(parent)
+            .ok()
+            .map(|p| p.join(path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| path.to_path_buf()),
+        _ => path.to_path_buf(),
     };
-    if opts.accel == "gpu" && !app.accel.gpu {
-        opts.accel = "cpu".into();
+    normalized
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+fn unique_target(dir: &Path, stem: &str, reserved: &HashSet<String>, check_disk: bool) -> PathBuf {
+    let mut n = 0u32;
+    loop {
+        let candidate_stem = if n == 0 {
+            stem.to_string()
+        } else {
+            format!("{stem}_{n}")
+        };
+        let path = ffmpeg::filename_from_stem(dir, &candidate_stem);
+        let blocked = reserved.contains(&path_key(&path)) || (check_disk && path.exists());
+        if !blocked {
+            return path;
+        }
+        n = n.saturating_add(1);
     }
-    if !presets::RESOLUTIONS
-        .iter()
-        .any(|r| r.key == opts.resolution)
-    {
-        opts.resolution = "1080".into();
+}
+
+pub fn start(app: &Shared, payload: &Value) -> Value {
+    match start_inner(app, payload) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
     }
-    if !opts.outdir.trim().is_empty() {
-        let _ = fs::create_dir_all(&opts.outdir);
+}
+
+fn start_inner(app: &Shared, payload: &Value) -> Result<Value, String> {
+    let inputs = parse_inputs(payload)?;
+    let accel_now = app.accel_snapshot();
+    if app.accel_pending.load(Ordering::SeqCst) && payload["accel"].as_str() == Some("gpu") {
+        return Err("正在检测硬件编码器，请稍候再选 GPU，或先使用 CPU 编码".into());
+    }
+    let mut opts = Opts::from_payload(payload, &app.features, accel_now.gpu)?;
+    if !opts.outdir.is_empty() {
+        let canonical = ensure_dir_writable(Path::new(&opts.outdir))?;
+        opts.outdir = canonical.to_string_lossy().into_owned();
     }
 
-    let mut infos: Vec<MediaInfo> = Vec::new();
-    for path in &files {
-        match ffmpeg::probe(&app.ffprobe, path) {
-            Ok(info) => infos.push(info),
-            Err(e) => app.log(format!("跳过 {e}")),
+    // 预检所有显式自定义目标（按完整目录路径判断，不混淆不同源目录下的同名文件）。
+    let mut explicit_seen: HashMap<String, usize> = HashMap::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let Some(stem) = &input.custom_stem else {
+            continue;
+        };
+        let dir = output_dir_for_source(&input.path, &opts);
+        let target = ffmpeg::filename_from_stem(&dir, stem);
+        if target.to_string_lossy().encode_utf16().count() > 240 {
+            return Err(format!(
+                "第 {} 个文件的完整输出路径过长，请缩短目录或文件名",
+                i + 1
+            ));
+        }
+        let key = path_key(&target);
+        if let Some(other) = explicit_seen.insert(key, i) {
+            return Err(format!(
+                "第 {} 个与第 {} 个文件的自定义输出路径相同：{}",
+                other + 1,
+                i + 1,
+                target.display()
+            ));
         }
     }
-    if infos.is_empty() {
-        return json!({"ok": false, "error": "没有可转换的文件"});
-    }
 
-    let jobs: Vec<JobState> = infos
+    let batch_id = NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let batch = Arc::new(BatchContext {
+        id: batch_id,
+        cancel: Arc::new(AtomicBool::new(false)),
+        job: Arc::new(JobGroup::new().map_err(|e| format!("无法创建进程回收 Job：{e}"))?),
+    });
+
+    let jobs: Vec<JobState> = inputs
         .iter()
         .enumerate()
-        .map(|(i, info)| JobState {
-            index: i,
-            name: info.name.clone(),
-            percent: 0.0,
-            state: "queued".into(),
-            encoder: None,
-            fallback: false,
+        .map(|(i, input)| {
+            let provisional_stem = input.custom_stem.clone().unwrap_or_else(|| {
+                format!(
+                    "{}_TV",
+                    ffmpeg::sanitize_auto_stem(
+                        Path::new(&input.path)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy())
+                            .as_deref()
+                            .unwrap_or("video")
+                    )
+                )
+            });
+            let target = ffmpeg::filename_from_stem(
+                &output_dir_for_source(&input.path, &opts),
+                &provisional_stem,
+            );
+            JobState {
+                index: i,
+                file_id: input.file_id.clone(),
+                name: target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{provisional_stem}.mp4")),
+                source_name: Path::new(&input.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| input.path.clone()),
+                percent: 0.0,
+                state: "probing".into(),
+                stage: "读取媒体信息".into(),
+                encoder: None,
+                fallback: false,
+                color_fallback: false,
+                error: None,
+                output_path: Some(target.to_string_lossy().into_owned()),
+                custom_name: input.custom_stem.clone(),
+                duration: 0.0,
+            }
         })
         .collect();
 
+    // 批次锁 -> 状态锁（与 cancel 的“先克隆 batch、释放后再锁 state”不构成反向嵌套）。
+    let mut batch_slot = app.batch.lock().unwrap();
     {
         let mut st = app.state.lock().unwrap();
+        if st.running {
+            return Err("已有任务正在运行或停止中".into());
+        }
         *st = EngineState {
             running: true,
             cancel: false,
+            phase: "probing".into(),
+            batch_id,
             index: 0,
-            total: infos.len(),
+            total: jobs.len(),
             percent: 0.0,
-            status: format!("并发 {} 开始转换", opts.parallel),
+            status: "正在检查输入文件…".into(),
             logs: Vec::new(),
             jobs,
             outputs: Vec::new(),
             parallel: opts.parallel,
+            parallel_auto: opts.parallel_auto,
+            revision: 1,
         };
+        *app.reservations.lock().unwrap() = None;
+        *batch_slot = Some(batch.clone());
+    }
+    drop(batch_slot);
+
+    let response_total = inputs.len();
+    let response_parallel = opts.parallel;
+    let response_auto = opts.parallel_auto;
+    let response_accel = opts.accel.clone();
+    let app_clone = app.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name(format!("tvp-batch-{batch_id}"))
+        .spawn(move || run_batch(&app_clone, batch, inputs, opts));
+    if let Err(e) = spawn_result {
+        {
+            let mut st = app.state.lock().unwrap();
+            st.running = false;
+            st.phase = "idle".into();
+            st.status = format!("无法启动调度线程：{e}");
+        }
+        *app.batch.lock().unwrap() = None;
+        return Err(format!("无法启动调度线程：{e}"));
     }
 
-    let total = infos.len();
-    let parallel = opts.parallel as usize;
-    let queue = Arc::new(Mutex::new(
-        (0..total).collect::<std::collections::VecDeque<usize>>(),
-    ));
-    let infos = Arc::new(infos);
-    let shared = app.clone();
-    let worker_opts = opts.clone();
-
-    std::thread::spawn(move || {
-        let mut handles = Vec::new();
-        for _ in 0..parallel {
-            let s = shared.clone();
-            let q = queue.clone();
-            let data = infos.clone();
-            let o = worker_opts.clone();
-            handles.push(std::thread::spawn(move || loop {
-                let idx = {
-                    let mut guard = q.lock().unwrap();
-                    match guard.pop_front() {
-                        Some(i) => i,
-                        None => break,
-                    }
-                };
-                if s.state.lock().unwrap().cancel {
-                    break;
-                }
-                run_job(&s, idx, &data[idx], &o);
-            }));
-        }
-        for h in handles {
-            let _ = h.join();
-        }
-        shared.finish();
-    });
-
-    json!({"ok": true, "total": total, "parallel": parallel, "accel": opts.accel})
+    Ok(
+        json!({"ok": true, "batch_id": batch_id, "total": response_total, "parallel": response_parallel, "parallelAuto": response_auto, "accel": response_accel}),
+    )
 }
 
-fn update_progress(app: &Shared, idx: usize, percent: f64) {
-    let mut st = app.state.lock().unwrap();
-    if let Some(job) = st.jobs.get_mut(idx) {
-        job.percent = percent;
-    }
-    if !st.jobs.is_empty() {
-        let sum: f64 = st.jobs.iter().map(|j| j.percent).sum();
-        st.percent = (sum / st.jobs.len() as f64 * 10.0).round() / 10.0;
+struct VolumeInfo {
+    fs_name: String,
+    free_bytes: u64,
+    removable: bool,
+}
+
+#[cfg(windows)]
+fn wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn volume_info(dir: &Path) -> Option<VolumeInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+    let abs = absolute_dir(dir.to_path_buf());
+    let path_w = wide_null(abs.as_os_str());
+    unsafe {
+        let mut root = [0u16; 260];
+        if GetVolumePathNameW(path_w.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
+            return None;
+        }
+        let mut fs_buf = [0u16; 64];
+        if GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        ) == 0
+        {
+            return None;
+        }
+        let fs_len = fs_buf.iter().position(|c| *c == 0).unwrap_or(fs_buf.len());
+        let fs_name = String::from_utf16_lossy(&fs_buf[..fs_len]);
+        let mut free = 0u64;
+        if GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
+        let drive_type = GetDriveTypeW(root.as_ptr());
+        Some(VolumeInfo {
+            fs_name,
+            free_bytes: free,
+            removable: drive_type == 2,
+        })
     }
 }
 
-fn run_job(app: &Shared, idx: usize, info: &MediaInfo, opts: &Opts) {
+#[cfg(not(windows))]
+fn volume_info(_dir: &Path) -> Option<VolumeInfo> {
+    let _ = std::mem::size_of::<VolumeInfo>();
+    None
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+}
+
+fn run_batch(app: &Shared, batch: Arc<BatchContext>, inputs: Vec<InputSpec>, opts: Opts) {
+    let paths: Vec<String> = inputs.iter().map(|i| i.path.clone()).collect();
+    let results = app.probe_batch(&paths, Some(batch.cancel.clone()));
+    let mut infos: Vec<Option<MediaInfo>> = vec![None; inputs.len()];
+    let mut messages = Vec::new();
+
     {
         let mut st = app.state.lock().unwrap();
-        if let Some(job) = st.jobs.get_mut(idx) {
-            job.state = "running".into();
-            st.status = format!("正在转换 {}", job.name);
+        for (i, r) in results.into_iter().enumerate() {
+            match r {
+                Ok(info) => {
+                    if !batch.cancelled() {
+                        st.jobs[i].duration = info.duration;
+                        st.jobs[i].stage = "已读取信息".into();
+                        infos[i] = Some(info);
+                    } else {
+                        st.jobs[i].state = "stopped".into();
+                        st.jobs[i].stage = "已停止".into();
+                    }
+                }
+                Err(e) if batch.cancelled() || e == "探测已取消" || e == "媒体探测已取消" =>
+                {
+                    st.jobs[i].state = "stopped".into();
+                    st.jobs[i].stage = "已停止".into();
+                }
+                Err(e) => {
+                    st.jobs[i].state = "failed".into();
+                    st.jobs[i].stage = "探测失败".into();
+                    st.jobs[i].error = Some(e.clone());
+                    messages.push(format!("跳过 {}：{e}", inputs[i].path));
+                }
+            }
+        }
+        st.index = terminal_count(&st);
+        recompute_progress(&mut st);
+        st.revision = st.revision.wrapping_add(1);
+    }
+    for m in messages {
+        app.log(m);
+    }
+
+    if batch.cancelled() {
+        app.finish(batch.id);
+        return;
+    }
+
+    let mut plans: Vec<Option<MediaPlan>> = vec![None; inputs.len()];
+    for i in 0..inputs.len() {
+        let Some(info) = &infos[i] else { continue };
+        if st_job_state(app, i) != "queued" && st_job_state(app, i) != "probing" {
+            continue;
+        }
+        if info.hdr && !(opts.libplacebo || (opts.zscale && opts.tonemap)) {
+            app.mark_job_failed(
+                i,
+                "当前 ffmpeg 缺少 HDR 色调映射所需的 libplacebo 或 zscale+tonemap".into(),
+            );
+            continue;
+        }
+        match ffmpeg::build_plan(info, &opts) {
+            Ok(plan) => plans[i] = Some(plan),
+            Err(e) => app.mark_job_failed(i, e),
         }
     }
 
-    let target = ffmpeg::target_path(info, opts);
-    let candidates = ffmpeg::build_candidates(&app.ffmpeg, info, opts, &app.accel, &target);
-    let want_gpu = opts.accel == "gpu" && app.accel.gpu;
-    if want_gpu {
-        app.log(format!(
-            "GPU 编码器：{}（体积可能偏差 ±30%）",
-            app.accel.label
-        ));
+    // 磁盘空间、FAT32 和输出目录可写性预检，并按可移动盘决定本地暂存。
+    let mut groups: BTreeMap<String, (PathBuf, Vec<usize>)> = BTreeMap::new();
+    for i in 0..inputs.len() {
+        if infos[i].is_some() && plans[i].is_some() && st_job_state(app, i) == "probing" {
+            let dir = output_dir_for_source(&inputs[i].path, &opts);
+            let key = path_key(&dir);
+            groups
+                .entry(key)
+                .or_insert_with(|| (dir, Vec::new()))
+                .1
+                .push(i);
+        }
     }
+
+    let mut storage_ok: HashSet<usize> = HashSet::new();
+    let mut staged_jobs: HashSet<usize> = HashSet::new();
+    for (_, (dir, indices)) in groups {
+        let canonical_dir = match ensure_dir_writable(&dir) {
+            Ok(d) => d,
+            Err(e) => {
+                for i in indices {
+                    app.mark_job_failed(i, e.clone());
+                }
+                continue;
+            }
+        };
+        let est_items: Vec<EstimateItem> = indices
+            .iter()
+            .map(|&i| infos[i].as_ref().unwrap().to_estimate_item())
+            .collect();
+        let est = match estimate::estimate_files(&est_items, &opts.to_estimate_options()) {
+            Ok(e) => e,
+            Err(e) => {
+                for i in indices {
+                    app.mark_job_failed(i, e.clone());
+                }
+                continue;
+            }
+        };
+        let mut group_ok: Vec<usize> = Vec::new();
+        let vol = volume_info(&canonical_dir);
+        let is_fat32 = vol.as_ref().is_some_and(|v| {
+            v.fs_name.to_ascii_uppercase().starts_with("FAT32")
+                || v.fs_name.eq_ignore_ascii_case("FAT")
+        });
+        for (pos, &i) in indices.iter().enumerate() {
+            let fe = &est.files[pos];
+            if is_fat32 {
+                if opts.target_size_mb.is_some() || opts.bitrate != "auto" {
+                    if fe.estimated_bytes > FAT32_SAFE_BYTES {
+                        app.mark_job_failed(i, format!("目标盘为 FAT32，预计单文件 {} 超过安全上限（约 3.8 GB）。请降低码率或使用目标大小上限模式。", format_bytes_short(fe.estimated_bytes)));
+                        continue;
+                    }
+                } else if fe.high_bytes > FAT32_SAFE_BYTES {
+                    app.log(format!("FAT32 提示：{} 的质量模式体积区间上界超过 4 GiB，建议改用固定码率或目标容量模式。", info_name(&infos[i])));
+                }
+            }
+            if !fe.feasible {
+                app.mark_job_failed(
+                    i,
+                    "目标大小过小，反算视频码率低于 300 kbps 下限，无法保证基本画质".into(),
+                );
+                continue;
+            }
+            group_ok.push(i);
+        }
+        if let Some(v) = &vol {
+            let needed: u64 = group_ok
+                .iter()
+                .map(|&i| est.files[indices.iter().position(|x| x == &i).unwrap()].estimated_bytes)
+                .sum();
+            if v.free_bytes < needed {
+                for i in group_ok {
+                    app.mark_job_failed(
+                        i,
+                        format!(
+                            "目标盘剩余空间不足（预计需约 {}，可用 {}）",
+                            format_bytes_short(needed),
+                            format_bytes_short(v.free_bytes)
+                        ),
+                    );
+                }
+                continue;
+            }
+            if v.removable {
+                let local_tmp = std::env::temp_dir();
+                let local_free = volume_info(&local_tmp).map(|v| v.free_bytes).unwrap_or(0);
+                if local_free > needed.saturating_mul(2) {
+                    for &i in &group_ok {
+                        staged_jobs.insert(i);
+                    }
+                    app.log("检测到可移动存储目标：先写入本地高速暂存，再分块拷入目标盘，减少 U 盘二次搬移 I/O");
+                }
+            }
+        }
+        for i in group_ok {
+            storage_ok.insert(i);
+        }
+    }
+
+    let valid_indices: Vec<usize> = (0..inputs.len())
+        .filter(|&i| {
+            storage_ok.contains(&i)
+                && infos[i].is_some()
+                && plans[i].is_some()
+                && st_job_state(app, i) == "probing"
+        })
+        .collect();
+
+    if valid_indices.is_empty() || batch.cancelled() {
+        app.finish(batch.id);
+        return;
+    }
+
+    let hdr_count = valid_indices
+        .iter()
+        .filter(|&&i| infos[i].as_ref().unwrap().hdr)
+        .count();
+    let sdr_count = valid_indices.len() - hdr_count;
+    let accel_now = app.accel_snapshot();
+    let gpu_mode = opts.use_gpu() && accel_now.gpu;
+    let effective_parallel = if opts.parallel_auto {
+        ffmpeg::adaptive_parallel(hdr_count, sdr_count, gpu_mode, accel_now.cpu_logical)
+    } else {
+        opts.parallel as usize
+    }
+    .min(valid_indices.len())
+    .max(1);
+
+    let local_stage_root = if staged_jobs.is_empty() {
+        PathBuf::new()
+    } else {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("TVVideoPro")
+            .join("staging")
+            .join(format!("batch-{}", batch.id))
+    };
+
+    // 在同一把状态锁下建预留表并转为 queued，消除“排队改名”与“预留建立”之间的窗口。
+    {
+        let mut st = app.state.lock().unwrap();
+        if st.cancel || batch.cancelled() {
+            drop(st);
+            app.finish(batch.id);
+            return;
+        }
+        let alloc_items: Vec<_> = valid_indices
+            .iter()
+            .map(|&i| {
+                let info = infos[i].as_ref().unwrap();
+                let plan = plans[i].as_ref().unwrap();
+                let dir = output_dir_for_source(&inputs[i].path, &opts);
+                (
+                    i,
+                    dir,
+                    ffmpeg::default_auto_stem(info, plan, &opts),
+                    st.jobs[i].custom_name.clone(),
+                )
+            })
+            .collect();
+        let table = Arc::new(Mutex::new(ReservationTable::allocate(alloc_items)));
+        {
+            let t = table.lock().unwrap();
+            for &i in &valid_indices {
+                let e = &t.entries[&i];
+                st.jobs[i].name = e
+                    .target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                st.jobs[i].output_path = Some(e.target.to_string_lossy().into_owned());
+                st.jobs[i].state = "queued".into();
+                st.jobs[i].stage = "排队中".into();
+            }
+        }
+        *app.reservations.lock().unwrap() = Some(table.clone());
+        st.parallel = effective_parallel as u8;
+        st.phase = "running".into();
+        st.status = format!("并发 {effective_parallel} 开始转换");
+        st.revision = st.revision.wrapping_add(1);
+    }
+
+    let queue = Arc::new(Mutex::new(
+        valid_indices.iter().copied().collect::<VecDeque<_>>(),
+    ));
+    let cpu_threads = (accel_now.cpu_logical / effective_parallel.max(1)).max(2);
+    let run_cfg = JobRunContext {
+        app,
+        batch: &batch,
+        opts: &opts,
+        cpu_threads,
+        local_stage_root: &local_stage_root,
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..effective_parallel {
+            scope.spawn(|| loop {
+                let idx = {
+                    let mut q = queue.lock().unwrap();
+                    q.pop_front()
+                };
+                let Some(i) = idx else { break };
+                let target = {
+                    let mut st = app.state.lock().unwrap();
+                    if st.cancel || batch.cancelled() {
+                        break;
+                    }
+                    let res_guard = app.reservations.lock().unwrap();
+                    let Some(table_arc) = res_guard.as_ref() else {
+                        break;
+                    };
+                    let t = table_arc.lock().unwrap();
+                    let target = t.entries[&i].target.clone();
+                    drop(t);
+                    drop(res_guard);
+                    if st.jobs[i].state != "queued" {
+                        continue;
+                    }
+                    st.jobs[i].state = "running".into();
+                    st.jobs[i].stage = "转码中".into();
+                    let name = st.jobs[i].name.clone();
+                    st.status = format!("正在转换 {name}");
+                    st.revision = st.revision.wrapping_add(1);
+                    target
+                };
+                let info = infos[i].as_ref().unwrap();
+                let plan = plans[i].as_ref().unwrap();
+                let use_local =
+                    staged_jobs.contains(&i) && !local_stage_root.as_os_str().is_empty();
+                run_job(&run_cfg, i, info, plan, target, use_local);
+            });
+        }
+    });
+
+    if !local_stage_root.as_os_str().is_empty() {
+        let _ = fs::remove_dir_all(&local_stage_root);
+    }
+    app.finish(batch.id);
+}
+
+fn st_job_state(app: &App, idx: usize) -> String {
+    app.state
+        .lock()
+        .unwrap()
+        .jobs
+        .get(idx)
+        .map(|j| j.state.clone())
+        .unwrap_or_default()
+}
+
+fn info_name(info: &Option<MediaInfo>) -> String {
+    info.as_ref()
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "文件".into())
+}
+
+struct PartFilesGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl Drop for PartFilesGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for p in &self.paths {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+struct JobRunContext<'a> {
+    app: &'a Shared,
+    batch: &'a Arc<BatchContext>,
+    opts: &'a Opts,
+    cpu_threads: usize,
+    local_stage_root: &'a Path,
+}
+
+fn run_job(
+    ctx: &JobRunContext<'_>,
+    idx: usize,
+    info: &MediaInfo,
+    plan: &MediaPlan,
+    target: PathBuf,
+    use_local: bool,
+) {
+    let app = ctx.app;
+    let batch = ctx.batch;
+    let opts = ctx.opts;
+    let cpu_threads = ctx.cpu_threads;
+    let local_stage_root = ctx.local_stage_root;
+    if use_local {
+        if let Err(e) = fs::create_dir_all(local_stage_root) {
+            app.mark_job_failed(idx, format!("无法创建本地暂存目录：{e}"));
+            return;
+        }
+    }
+    let part = if use_local {
+        local_stage_root.join(format!("job-{idx}-{}.part.mp4", batch.id))
+    } else {
+        let dir = target.parent().unwrap_or(Path::new("."));
+        dir.join(format!(
+            ".{}.part-{}-{}.mp4",
+            target
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
+            batch.id,
+            idx
+        ))
+    };
+    let copy_part = copy_part_path(&target, batch.id, idx);
+    let mut guard = PartFilesGuard {
+        paths: vec![part.clone(), copy_part.clone()],
+        armed: true,
+    };
+
     app.log(format!(
         "开始：{} → {}",
         info.name,
         target
             .file_name()
-            .map(|s| s.to_string_lossy().to_string())
+            .map(|s| s.to_string_lossy())
             .unwrap_or_default()
     ));
 
-    let mut success = false;
-    let mut used_encoder: Option<String> = None;
-    for (attempt, cmd) in candidates.iter().enumerate() {
-        if app.state.lock().unwrap().cancel {
+    {
+        let mut st = app.state.lock().unwrap();
+        if plan.expected_duration > 0.0 {
+            st.jobs[idx].duration = plan.expected_duration;
+            recompute_progress(&mut st);
+        }
+    }
+    let mut spec = ffmpeg::initial_attempt(info, opts);
+    let mut attempted = Vec::new();
+    let mut gpu_failed = false;
+    let mut last_error = String::new();
+
+    loop {
+        if batch.cancelled() {
             break;
         }
-        if attempt > 0 {
-            app.log(format!("GPU 编码失败，回退 CPU：{}", info.name));
-            let mut st = app.state.lock().unwrap();
-            if let Some(job) = st.jobs.get_mut(idx) {
-                job.fallback = true;
-            }
+        attempted.push(spec);
+        let accel_now = app.accel_snapshot();
+        let cmd = ffmpeg::build_candidate(
+            &app.ffmpeg,
+            info,
+            opts,
+            &accel_now,
+            plan,
+            spec,
+            ffmpeg::RenderTarget {
+                cpu_threads,
+                path: &part,
+            },
+        );
+        if attempted.len() == 1 {
+            let mode = if spec.gpu {
+                format!("GPU {}", accel_now.label)
+            } else {
+                "CPU libx264".into()
+            };
+            let color_note = match spec.color {
+                ColorMode::Placebo => "libplacebo BT.2390（合并缩放）",
+                ColorMode::Software => "软件兼容色调映射",
+                ColorMode::Sdr => "SDR",
+            };
+            app.log(format!(
+                "编码配置：{mode}；{color_note}；Level {}",
+                plan.level
+            ));
         }
-        match run_cmd(app, idx, cmd, info.duration) {
-            Ok(encoder) => {
-                success = true;
-                used_encoder = encoder;
+
+        let encode_cap = if use_local { 90.0 } else { 99.0 };
+        let progress_app = app.clone();
+        let duration = info.duration;
+        let on_stdout: LineCallback = Arc::new(move |line: &str| {
+            if let Some(sec) = ffmpeg::parse_out_time(line) {
+                progress_app.update_job_progress(idx, sec, encode_cap);
+            }
+        });
+        let _ = duration;
+        let encoder_app = app.clone();
+        let on_stderr: LineCallback = Arc::new(move |line: &str| {
+            if let Some(enc) = ffmpeg::parse_encoder_line(line) {
+                encoder_app.set_job_encoder_if_running(idx, enc);
+            }
+        });
+
+        let outcome = run_process(
+            &app.ffmpeg,
+            &cmd[1..],
+            ProcessConfig {
+                timeout: Duration::from_secs(6 * 3600),
+                activity_timeout: Some(Duration::from_secs(600)),
+                cancel: Some(batch.cancel.clone()),
+                stdout_limit: 0,
+                stderr_limit: 256 * 1024,
+                keep_stdout: false,
+                job: Some(batch.job.clone()),
+                on_stdout_line: Some(on_stdout),
+                on_stderr_line: Some(on_stderr),
+            },
+        );
+
+        let kind = match outcome {
+            Err(e) => {
+                last_error = e.clone();
+                app.log(format!("启动或运行错误：{e}"));
+                if batch.cancelled() {
+                    break;
+                }
+                FailureKind::Verify
+            }
+            Ok(o) if o.cancelled || batch.cancelled() => {
+                last_error = "已取消".into();
                 break;
             }
-            Err(e) => {
-                app.log(format!("错误：{e}"));
+            Ok(o) if !o.success() => {
+                let stderr = o.stderr_text();
+                let summary = ffmpeg::summarize_stderr(&stderr);
+                last_error = format!("退出码 {}：{summary}", o.code);
+                app.log(format!("编码尝试失败：{last_error}"));
+                ffmpeg::classify_failure(&stderr, o.code, o.timed_out)
             }
-        }
-    }
+            Ok(_) => {
+                app.set_job_stage(idx, "校验输出");
+                match ffmpeg::verify_output(&app.ffprobe, &part, info, plan) {
+                    Ok(out_info) => {
+                        app.set_job_stage(idx, "提交输出");
+                        match commit_verified(
+                            &part, &target, use_local, batch, app, idx, &copy_part,
+                        ) {
+                            Ok(()) => {
+                                let encoder = app.state.lock().unwrap().jobs[idx]
+                                    .encoder
+                                    .clone()
+                                    .unwrap_or_else(|| out_info.vcodec.clone());
+                                let mut st = app.state.lock().unwrap();
+                                st.jobs[idx].state = "done".into();
+                                st.jobs[idx].stage = "完成".into();
+                                st.jobs[idx].percent = 100.0;
+                                st.jobs[idx].fallback = gpu_failed;
+                                st.jobs[idx].color_fallback =
+                                    spec.color == ColorMode::Software && info.hdr;
+                                st.jobs[idx].encoder = Some(encoder.clone());
+                                st.jobs[idx].error = None;
+                                st.jobs[idx].output_path =
+                                    Some(target.to_string_lossy().into_owned());
+                                st.outputs.push(out_info.clone());
+                                let size_mb = out_info.size / 1_048_576.0;
+                                let label = format!(
+                                    "完成：{}  {}×{}  {}  {:.1}fps  {:.1}MB  编码器 {}",
+                                    target
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy())
+                                        .unwrap_or_default(),
+                                    out_info.width,
+                                    out_info.height,
+                                    out_info.vcodec,
+                                    out_info.fps,
+                                    size_mb,
+                                    encoder
+                                );
+                                App::push_log(&mut st, label);
+                                st.index = terminal_count(&st);
+                                recompute_progress(&mut st);
+                                guard.armed = false;
+                                return;
+                            }
+                            Err(e) => {
+                                last_error = e;
+                                if batch.cancelled() {
+                                    break;
+                                }
+                                if last_error.starts_with("写入")
+                                    || last_error.contains("空间")
+                                    || last_error.contains("拒绝")
+                                {
+                                    break;
+                                }
+                                FailureKind::Verify
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_error = e.clone();
+                        app.log(format!("输出校验未通过：{e}"));
+                        FailureKind::Verify
+                    }
+                }
+            }
+        };
 
-    if success {
-        let encoder = used_encoder.unwrap_or_else(|| "unknown".into());
-        let mut out_info = ffmpeg::probe(&app.ffprobe, &target.to_string_lossy()).ok();
-        {
-            let mut st = app.state.lock().unwrap();
-            if let Some(job) = st.jobs.get_mut(idx) {
-                job.state = "done".into();
-                job.percent = 100.0;
-                job.encoder = Some(encoder.clone());
-            }
-            if let Some(info2) = out_info.take() {
-                st.logs.push(format!(
-                    "完成：{}  {}×{}  {}  {:.1}fps  {:.1}MB  编码器 {}",
-                    info2.name,
-                    info2.width,
-                    info2.height,
-                    info2.vcodec,
-                    info2.fps,
-                    info2.size / 1048576.0,
-                    encoder
+        if let Some(next) = ffmpeg::next_attempt(spec, kind, opts, &attempted) {
+            if spec.gpu && !next.gpu {
+                gpu_failed = true;
+                {
+                    let mut st = app.state.lock().unwrap();
+                    st.jobs[idx].fallback = true;
+                    st.jobs[idx].stage = "CPU 回退中".into();
+                    st.revision = st.revision.wrapping_add(1);
+                }
+                app.log(format!("GPU 编码失败，回退 CPU：{}", info.name));
+            } else if spec.color != ColorMode::Software && next.color == ColorMode::Software {
+                {
+                    let mut st = app.state.lock().unwrap();
+                    st.jobs[idx].color_fallback = true;
+                    st.jobs[idx].stage = "兼容色调映射".into();
+                    st.revision = st.revision.wrapping_add(1);
+                }
+                app.log(format!(
+                    "色调映射初始化失败，改用软件兼容模式：{}",
+                    info.name
                 ));
-                st.outputs.push(info2);
             }
+            let _ = fs::remove_file(&part);
+            spec = next;
+            continue;
         }
-    } else {
-        let cancelled = app.state.lock().unwrap().cancel;
-        let mut st = app.state.lock().unwrap();
-        if let Some(job) = st.jobs.get_mut(idx) {
-            job.state = if cancelled {
-                "stopped".into()
-            } else {
-                "failed".into()
-            };
-            job.percent = if cancelled { job.percent } else { 100.0 };
-        }
-        if !cancelled {
-            st.logs.push(format!("失败：{}", info.name));
-        }
+        break;
     }
 
-    let st = app.state.lock().unwrap();
-    if !st.jobs.is_empty() {
-        let sum: f64 = st.jobs.iter().map(|j| j.percent).sum();
-        let done = st
-            .jobs
-            .iter()
-            .filter(|j| matches!(j.state.as_str(), "done" | "failed" | "stopped"))
-            .count();
-        drop(st);
-        let mut st = app.state.lock().unwrap();
-        st.percent = (sum / st.jobs.len() as f64 * 10.0).round() / 10.0;
-        st.index = done;
+    let mut st = app.state.lock().unwrap();
+    let cancelled = batch.cancelled() || st.cancel;
+    st.jobs[idx].state = if cancelled {
+        "stopped".into()
+    } else {
+        "failed".into()
+    };
+    st.jobs[idx].stage = if cancelled {
+        "已停止".into()
+    } else {
+        "失败".into()
+    };
+    st.jobs[idx].error = if cancelled {
+        None
+    } else {
+        Some(last_error.clone())
+    };
+    if !cancelled {
+        App::push_log(&mut st, format!("失败：{} — {}", info.name, last_error));
+    }
+    st.index = terminal_count(&st);
+    recompute_progress(&mut st);
+    st.revision = st.revision.wrapping_add(1);
+}
+
+fn copy_part_path(target: &Path, batch_id: u64, idx: usize) -> PathBuf {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    dir.join(format!(
+        ".{}.copy-{}-{}.part",
+        target
+            .file_stem()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default(),
+        batch_id,
+        idx
+    ))
+}
+
+fn commit_verified(
+    part: &Path,
+    target: &Path,
+    use_local: bool,
+    batch: &BatchContext,
+    app: &App,
+    idx: usize,
+    copy_part: &Path,
+) -> Result<(), String> {
+    if batch.cancelled() {
+        return Err("任务已取消".into());
+    }
+    if !use_local {
+        fs::rename(part, target)
+            .map_err(|e| format!("提交输出文件失败（目标可能已被外部占用）：{e}"))?;
+        return Ok(());
+    }
+
+    app.set_job_stage(idx, "写入目标存储");
+    let result = (|| {
+        let mut src = fs::File::open(part).map_err(|e| format!("读取本地暂存文件失败：{e}"))?;
+        let total = src.metadata().map_err(|e| e.to_string())?.len();
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(copy_part)
+            .map_err(|e| format!("写入目标目录失败（权限/空间）：{e}"))?;
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut copied = 0u64;
+        loop {
+            if batch.cancelled() {
+                return Err("拷贝已取消".into());
+            }
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("读取暂存文件失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| format!("写入目标盘失败：{e}"))?;
+            copied += n as u64;
+            let mut st = app.state.lock().unwrap();
+            st.jobs[idx].percent = if total > 0 {
+                90.0 + 9.9 * (copied as f64 / total as f64)
+            } else {
+                99.0
+            };
+            recompute_progress(&mut st);
+            st.revision = st.revision.wrapping_add(1);
+        }
+        dst.flush().map_err(|e| format!("刷新目标文件失败：{e}"))?;
+        drop(dst);
+        fs::rename(copy_part, target).map_err(|e| format!("提交目标文件失败：{e}"))?;
+        let _ = fs::remove_file(part);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(copy_part);
+    }
+    result
+}
+
+/// 纯预览：返回与当前参数一致、考虑了磁盘同名后缀的最终文件名。
+pub fn preview_plan(app: &Shared, payload: &Value) -> Value {
+    let inputs = match parse_inputs(payload) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let opts = match Opts::from_payload(payload, &app.features, app.accel_snapshot().gpu) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let raw_items = payload["items"].as_array().cloned().unwrap_or_default();
+    let mut alloc = Vec::new();
+    let mut infos_out = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let media: MediaInfo = match raw_items.get(i) {
+            Some(v) if v.get("width").and_then(Value::as_u64).unwrap_or(0) > 0 => {
+                match serde_json::from_value::<MediaInfo>(v.clone()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return json!({"ok": false, "error": format!("预览媒体信息格式错误：{e}")})
+                    }
+                }
+            }
+            _ => match app.probe_one_cached(&input.path, None) {
+                Ok(m) => m,
+                Err(e) => return json!({"ok": false, "error": e}),
+            },
+        };
+        let plan = match ffmpeg::build_plan(&media, &opts) {
+            Ok(p) => p,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
+        let dir = output_dir_for_source(&input.path, &opts);
+        let base = ffmpeg::default_auto_stem(&media, &plan, &opts);
+        alloc.push((i, dir, base, input.custom_stem.clone()));
+        infos_out.push(input.custom_stem.is_some());
+    }
+    let table = ReservationTable::allocate(alloc);
+    let items: Vec<Value> = (0..inputs.len()).map(|i| {
+        let e = &table.entries[&i];
+        json!({
+            "file_id": inputs[i].file_id,
+            "name": e.target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            "path": e.target.to_string_lossy(),
+            "custom": infos_out[i],
+        })
+    }).collect();
+    json!({"ok": true, "items": items})
+}
+
+pub fn estimate(_app: &Shared, payload: &Value) -> Value {
+    let opts = match Opts::from_payload(payload, &_app.features, true) {
+        Ok(o) => o,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let mut items = Vec::new();
+    if let Some(arr) = payload["estimateItems"].as_array() {
+        for v in arr {
+            match serde_json::from_value::<EstimateItem>(v.clone()) {
+                Ok(item) => items.push(item),
+                Err(e) => return json!({"ok": false, "error": format!("估算项格式错误：{e}")}),
+            }
+        }
+    } else if let Some(arr) = payload["items"].as_array() {
+        for v in arr {
+            if let Ok(m) = serde_json::from_value::<MediaInfo>(v.clone()) {
+                items.push(m.to_estimate_item());
+            }
+        }
+    }
+    match estimate::estimate_files(&items, &opts.to_estimate_options()) {
+        Ok(summary) => {
+            let mut v = serde_json::to_value(summary).unwrap_or(Value::Null);
+            v["ok"] = json!(true);
+            v
+        }
+        Err(e) => json!({"ok": false, "error": e}),
     }
 }
 
-/// 返回 Ok(实际编码器名)。stderr 用于解析 `-> h264 (h264_amf)`。
-fn run_cmd(
-    app: &Shared,
-    idx: usize,
-    cmd: &[String],
-    duration: f64,
-) -> Result<Option<String>, String> {
-    let mut process = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|e| format!("无法启动 ffmpeg：{e}"))?;
+/// 选择聚合吞吐最高的并发数；在最高吞吐 3% 以内优先选更少的并发以节省内存。
+pub fn choose_best_parallel(results: &[(usize, f64)]) -> Option<usize> {
+    let best = results.iter().map(|r| r.1).fold(0.0_f64, f64::max);
+    if best <= 0.0 {
+        return None;
+    }
+    results
+        .iter()
+        .filter(|r| r.1 >= best * 0.97)
+        .map(|r| r.0)
+        .min()
+}
 
-    let stdout = process.stdout.take().ok_or("无法读取 ffmpeg 输出")?;
-    let stderr = process.stderr.take().ok_or("无法读取 ffmpeg 日志")?;
+pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
+    let Some(first_path) = payload["path"].as_str() else {
+        return json!({"ok": false, "error": "缺少用于测速的样本文件"});
+    };
+    let accel_now = app.accel_snapshot();
+    let opts = match Opts::from_payload(payload, &app.features, accel_now.gpu) {
+        Ok(o) => o,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let info = match app.probe_one_cached(first_path, None) {
+        Ok(i) => i,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let plan = match ffmpeg::build_plan(&info, &opts) {
+        Ok(p) => p,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let sample_sec = info.duration.clamp(0.5, 1.5);
+    let mut base = ffmpeg::build_candidate(
+        &app.ffmpeg,
+        &info,
+        &opts,
+        &accel_now,
+        &plan,
+        ffmpeg::initial_attempt(&info, &opts),
+        ffmpeg::RenderTarget {
+            cpu_threads: accel_now.cpu_logical,
+            path: Path::new("null-out"),
+        },
+    );
+    // 改为 lavfi/文件片段输出到 null，不写磁盘文件。
+    base.truncate(base.len() - 1);
+    base.retain(|a| a != "+faststart");
+    base.extend([
+        "-t".into(),
+        format!("{sample_sec:.2}"),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
 
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stderr);
-        let _ = reader.read_to_string(&mut buf);
-        buf
-    });
-
-    app.procs.lock().unwrap().insert(idx, process);
-
-    let mut last = 0.0;
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if let Some(sec) = ffmpeg::parse_out_time(&line) {
-            if duration > 0.0 {
-                let pct = (sec / duration * 1000.0).round() / 10.0;
-                let pct = pct.min(99.0);
-                if pct > last {
-                    last = pct;
-                    update_progress(app, idx, pct);
-                }
+    let mut candidates = vec![1usize, 2, 3];
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut results = Vec::new();
+    for n in candidates {
+        let started = std::time::Instant::now();
+        let mut threads = Vec::new();
+        for _ in 0..n {
+            let args = base.clone();
+            let ffmpeg_exe = app.ffmpeg.clone();
+            let mut opts_base = opts.clone();
+            if !opts_base.use_gpu() {
+                // 固定每路线程预算，避免多路 x264 超额订阅。
+                let threads_per = (accel_now.cpu_logical / n).max(2);
+                opts_base.parallel = n as u8;
+                let plan_for_n =
+                    ffmpeg::build_plan(&info, &opts_base).unwrap_or_else(|_| plan.clone());
+                let mut rebuilt = ffmpeg::build_candidate(
+                    &ffmpeg_exe,
+                    &info,
+                    &opts_base,
+                    &accel_now,
+                    &plan_for_n,
+                    ffmpeg::initial_attempt(&info, &opts_base),
+                    ffmpeg::RenderTarget {
+                        cpu_threads: threads_per,
+                        path: Path::new("null-out"),
+                    },
+                );
+                rebuilt.truncate(rebuilt.len() - 1);
+                rebuilt.retain(|a| a != "+faststart");
+                rebuilt.extend([
+                    "-t".into(),
+                    format!("{sample_sec:.2}"),
+                    "-f".into(),
+                    "null".into(),
+                    "-".into(),
+                ]);
+                threads.push(std::thread::spawn(move || {
+                    run_process(
+                        &ffmpeg_exe,
+                        &rebuilt[1..],
+                        ProcessConfig {
+                            timeout: Duration::from_secs(90),
+                            ..Default::default()
+                        },
+                    )
+                }));
+            } else {
+                threads.push(std::thread::spawn(move || {
+                    run_process(
+                        &ffmpeg_exe,
+                        &args[1..],
+                        ProcessConfig {
+                            timeout: Duration::from_secs(90),
+                            ..Default::default()
+                        },
+                    )
+                }));
             }
         }
+        let ok = threads.into_iter().all(|h| {
+            h.join()
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|o| o.success())
+        });
+        if ok {
+            let elapsed = started.elapsed().as_secs_f64();
+            results.push((n, (n as f64 * sample_sec) / elapsed.max(0.001)));
+        }
+    }
+    match choose_best_parallel(&results) {
+        Some(best) => json!({
+            "ok": true,
+            "parallel": best,
+            "results": results.iter().map(|(n, fps)| json!({"parallel": n, "fps": (fps * 10.0).round() / 10.0})).collect::<Vec<_>>(),
+        }),
+        None => json!({"ok": false, "error": "测速样本未能完成转码，保持当前并发设置"}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_prevents_collision_and_custom_wins_over_auto() {
+        let dir = PathBuf::from("D:/nonexistent-reservation-test");
+        let items = vec![
+            (0, dir.clone(), "same".into(), None),
+            (1, dir.clone(), "same".into(), None),
+            (2, dir.clone(), "explicit".into(), Some("explicit".into())),
+        ];
+        let mut table = ReservationTable::allocate(items);
+        assert_ne!(
+            path_key(&table.entries[&0].target),
+            path_key(&table.entries[&1].target)
+        );
+        assert!(table.rename(1, "explicit").is_err());
+        let changes = table.rename(1, "same").unwrap();
+        let paths: HashSet<_> = changes.iter().map(|(_, p)| path_key(p)).collect();
+        assert_eq!(changes.len(), 2, "auto collision should also be reassigned");
+        assert!(paths.len() >= 2);
     }
 
-    let mut child = app.procs.lock().unwrap().remove(&idx);
-    let status = child.as_mut().map(|c| c.wait());
-    let code = status
-        .and_then(|r| r.ok())
-        .and_then(|s| s.code())
-        .unwrap_or(-1);
-
-    let stderr_text = err_handle.join().unwrap_or_default();
-    let encoder = ffmpeg::parse_encoder(&stderr_text);
-
-    if code == 0 {
-        Ok(encoder)
-    } else if app.state.lock().unwrap().cancel {
-        Err("已取消".into())
-    } else {
-        Err(ffmpeg::last_error_line(&stderr_text))
+    #[test]
+    fn choose_best_parallel_prefers_memory_efficient_ties() {
+        let results = [(1, 50.0), (2, 98.0), (3, 99.0)];
+        assert_eq!(choose_best_parallel(&results), Some(2));
+        assert_eq!(choose_best_parallel(&[]), None);
     }
 }

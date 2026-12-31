@@ -1,0 +1,294 @@
+[
+  {
+    "name": "vector_0",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "1080",
+      "bitrate": "5000",
+      "custom_mbps": 5,
+      "fps": "30",
+      "accel": "cpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 4108050000
+  },
+  {
+    "name": "vector_1",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "720",
+      "bitrate": "2000",
+      "custom_mbps": 5,
+      "fps": "src",
+      "accel": "gpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 1698300000
+  },
+  {
+    "name": "vector_2",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "1080",
+      "bitrate": "auto",
+      "custom_mbps": 5,
+      "fps": "src",
+      "accel": "cpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 4446906750
+  },
+  {
+    "name": "vector_3",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "1080",
+      "bitrate": "auto",
+      "custom_mbps": 5,
+      "fps": "30",
+      "accel": "gpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 2790261000
+  },
+  {
+    "name": "vector_4",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "src",
+      "bitrate": "auto",
+      "custom_mbps": 5,
+      "fps": "src",
+      "accel": "cpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 8080809750
+  },
+  {
+    "name": "vector_5",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "1080",
+      "bitrate": "custom",
+      "custom_mbps": 12.5,
+      "fps": "24",
+      "accel": "cpu",
+      "target_size_mb": null
+    },
+    "expected_estimated_bytes": 10132425000
+  },
+  {
+    "name": "vector_6",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "1080",
+      "bitrate": "5000",
+      "custom_mbps": 5,
+      "fps": "src",
+      "accel": "cpu",
+      "target_size_mb": 1800
+    },
+    "expected_estimated_bytes": 1799739000
+  },
+  {
+    "name": "vector_7",
+    "items": [
+      {
+        "duration": 3600,
+        "width": 3840,
+        "height": 2160,
+        "rotation": 0,
+        "fps": 30,
+        "video_bitrate": 40000000,
+        "has_audio": true
+      },
+      {
+        "duration": 1800,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 0,
+        "fps": 60,
+        "video_bitrate": 15000000,
+        "has_audio": false
+      },
+      {
+        "duration": 900,
+        "width": 1920,
+        "height": 1080,
+        "rotation": 90,
+        "fps": 29.97,
+        "video_bitrate": 12000000,
+        "has_audio": true
+      }
+    ],
+    "options": {
+      "resolution": "360",
+      "bitrate": "1000",
+      "custom_mbps": 5,
+      "fps": "24",
+      "accel": "cpu",
+      "target_size_mb": 400
+    },
+    "expected_estimated_bytes": 1199481750
+  }
+]
