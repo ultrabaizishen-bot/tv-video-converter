@@ -125,7 +125,9 @@ Get-ChildItem -LiteralPath $outFull -File | Where-Object { $_.Name -ne 'SHA256SU
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
     $hashLines += "$h  $($_.Name)"
 }
-$hashLines | Set-Content -Encoding ASCII (Join-Path $outFull 'SHA256SUMS.txt')
+$hashPath = Join-Path $outFull 'SHA256SUMS.txt'
+$hashText = (($hashLines -join "`n") + "`n")
+[System.IO.File]::WriteAllText($hashPath, $hashText, (New-Object System.Text.ASCIIEncoding($false)))
 
 $sizeMb = [math]::Round((Get-Item -LiteralPath $destExe).Length / 1MB, 2)
 Write-Host "Build complete: $destExe ($sizeMb MB)"
