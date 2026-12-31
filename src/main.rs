@@ -1,11 +1,6 @@
 //! 视频转码器 · Rust（wry + WebView2）单文件桌面应用
 #![windows_subsystem = "windows"]
 
-mod engine;
-mod ffmpeg;
-mod presets;
-mod runtime;
-
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,9 +8,8 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
+use tvvideopro::{engine, ffmpeg, runtime, APP_VERSION};
 use wry::WebViewBuilder;
-
-pub const APP_VERSION: &str = "3.0.0";
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
@@ -29,6 +23,7 @@ enum UserEvent {
 
 fn build_html() -> String {
     INDEX_HTML
+        .replace("__APP_VERSION__", APP_VERSION)
         .replace(
             "<link rel=\"stylesheet\" href=\"styles.css\" />",
             &format!("<style>\n{STYLES_CSS}\n</style>"),

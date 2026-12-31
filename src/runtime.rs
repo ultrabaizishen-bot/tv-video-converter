@@ -65,7 +65,8 @@ fn extract_embedded() -> Option<Tools> {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let name = entry.name().to_string();
+            let Ok(raw_name) = entry.name() else { continue };
+            let name = raw_name.to_string();
             if !name.contains("/bin/") {
                 continue;
             }
