@@ -32,11 +32,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [lints.cargo]
 # GUI 专用依赖仅供 TVVideoPro 二进制目标使用，混合 lib/bin 包会误报为库目标未使用。
-unused-dependencies = "allow"
+unused_dependencies = "allow"
 
 [profile.release]
 opt-level = "z"
