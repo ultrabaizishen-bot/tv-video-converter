@@ -107,6 +107,17 @@
       </div>
 
       <div class="field">
+        <span class="field__label">加速档位</span>
+        <div class="field-stack">
+          <div class="segmented" role="radiogroup" aria-label="加速档位" id="speedModeGroup" data-group="speedMode">
+            <button type="button" role="radio" aria-checked="true" data-value="balanced">均衡画质<span class="chip-tag">推荐</span></button>
+            <button type="button" role="radio" aria-checked="false" data-value="fast">极速优先<span class="chip-tag">更快</span></button>
+          </div>
+          <p class="hint-inline" id="speedModeHint">均衡：Lanczos 缩放 + x264 medium；极速：bicubic 缩放 + x264 faster（速度优先，画质略降）。</p>
+        </div>
+      </div>
+
+      <div class="field">
         <span class="field__label">同时转码</span>
         <div class="field-stack">
           <div class="parallel-row">

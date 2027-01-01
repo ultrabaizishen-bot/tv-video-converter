@@ -17,6 +17,19 @@ pub struct EstimateItem {
     #[serde(default)]
     pub video_bitrate: f64,
     pub has_audio: bool,
+    /// 每文件音频码率（kbps），0 或缺省按 160 kbps 估算；AAC 直拷时填源音轨实际码率。
+    #[serde(default)]
+    pub audio_kbps: f64,
+}
+
+fn audio_kbps_of(item: &EstimateItem) -> f64 {
+    if !item.has_audio {
+        0.0
+    } else if item.audio_kbps.is_finite() && item.audio_kbps > 0.0 {
+        item.audio_kbps
+    } else {
+        160.0
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,7 +144,7 @@ pub fn video_kbps_for_item(
             return Err("目标容量反算码率需要已知文件时长（当前有时长未知的文件）".into());
         }
         let target_bytes = target_mb * 1_000_000.0;
-        let audio_bps = if item.has_audio { 160_000.0 } else { 0.0 };
+        let audio_bps = audio_kbps_of(item) * 1000.0;
         let audio_bytes = audio_bps * item.duration / 8.0;
         let available_video_bytes = target_bytes / 1.02 - audio_bytes;
         let raw_kbps = available_video_bytes * 8.0 / item.duration / 1000.0;
@@ -194,7 +207,7 @@ pub fn estimate_files(
 
     for item in items {
         let (kbps, feasible) = video_kbps_for_item(item, opts)?;
-        let audio_kbps = if item.has_audio { 160.0 } else { 0.0 };
+        let audio_kbps = audio_kbps_of(item);
         let bytes_f = (kbps as f64 + audio_kbps) * 1000.0 * item.duration / 8.0 * 1.02;
         let (lo_f, hi_f) = match mode {
             "target" => (0.90, 1.12),
@@ -267,6 +280,7 @@ mod tests {
             fps: 30.0,
             video_bitrate: 40_000_000.0,
             has_audio: true,
+            audio_kbps: 0.0,
         };
         let mut opts = EstimateOptions {
             resolution: "1080".into(),
@@ -290,6 +304,46 @@ mod tests {
         let t = estimate_files(&[base_item], &opts).unwrap();
         assert!(t.estimated_bytes <= 1_800_000_000);
         assert!(t.files[0].feasible);
+    }
+
+    #[test]
+    fn explicit_audio_kbps_changes_size_and_target_video_kbps() {
+        let item = EstimateItem {
+            duration: 100.0,
+            width: 1920,
+            height: 1080,
+            rotation: 0,
+            fps: 30.0,
+            video_bitrate: 4_000_000.0,
+            has_audio: true,
+            audio_kbps: 125.353,
+        };
+        let mut opts = EstimateOptions {
+            resolution: "1080".into(),
+            bitrate: "auto".into(),
+            custom_mbps: 5.0,
+            fps: "src".into(),
+            accel: "cpu".into(),
+            target_size_mb: None,
+        };
+        let low_audio = estimate_files(std::slice::from_ref(&item), &opts).unwrap();
+        let mut default_item = item.clone();
+        default_item.audio_kbps = 0.0;
+        let default_audio = estimate_files(std::slice::from_ref(&default_item), &opts).unwrap();
+        assert!(low_audio.estimated_bytes < default_audio.estimated_bytes);
+
+        opts.target_size_mb = Some(100.0);
+        let (vk_src, _) = video_kbps_for_item(&item, &opts).unwrap();
+        let (vk_def, _) = video_kbps_for_item(&default_item, &opts).unwrap();
+        assert!(vk_src > vk_def, "AAC 直拷节省的音频码率应转给视频预算");
+        assert_eq!(audio_kbps_of(&item), 125.353);
+        assert_eq!(
+            audio_kbps_of(&EstimateItem {
+                has_audio: false,
+                ..default_item.clone()
+            }),
+            0.0
+        );
     }
 
     #[test]

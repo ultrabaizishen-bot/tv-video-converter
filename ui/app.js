@@ -30,6 +30,7 @@
     customMbpsRaw: "5",
     fps: "src",
     accel: "cpu",
+    speedMode: "balanced",
     parallel: "auto",
     targetMode: false,
     targetSizeRaw: "3800",
@@ -140,10 +141,19 @@
       customMbps: customMbpsValue(),
       fps: state.fps,
       accel: state.accel,
+      speedMode: state.speedMode,
       parallel: state.parallel === "auto" ? "auto" : Number(state.parallel),
       outdir: state.outdir.trim(),
       targetSizeMB: state.targetMode ? Number(state.targetSizeRaw) : null,
     };
+  }
+
+  function estAudioKbpsOf(f) {
+    if (!f || !f.has_audio) return 0;
+    if (f.acodec === "aac" && Number(f.channels) === 2 && Number(f.audio_sample_rate) === 48000 && Number(f.audio_bitrate) > 0) {
+      return Number(f.audio_bitrate) / 1000;
+    }
+    return 160;
   }
 
   function estimateItemOf(f) {
@@ -155,6 +165,7 @@
       fps: f.fps,
       video_bitrate: f.video_bitrate || 0,
       has_audio: !!f.has_audio,
+      audio_kbps: estAudioKbpsOf(f),
     };
   }
 
@@ -294,6 +305,16 @@
     }
     node.textContent = notes.join("；");
     node.hidden = notes.length === 0;
+
+    const speedNode = $("speedModeHint");
+    if (speedNode) {
+      const base = "均衡：Lanczos 缩放 + x264 medium；极速：bicubic 缩放 + x264 faster（速度优先，画质略降）。";
+      const highFpsSrc = state.files.some((f) => Number(f.fps) > 31);
+      const tip = highFpsSrc && state.fps === "src"
+        ? " 源为高帧率片源：改选 30/25/24fps（或 720p）可进一步显著提速并提升老电视兼容性。"
+        : "";
+      speedNode.textContent = base + tip;
+    }
   }
 
   function refreshParamInputErrors() {
@@ -518,7 +539,7 @@
   }
 
   function syncPresetSelectionUi() {
-    const values = { resolution: state.resolution, bitrate: state.bitrate, fps: state.fps, parallel: String(state.parallel), accel: state.accel };
+    const values = { resolution: state.resolution, bitrate: state.bitrate, fps: state.fps, parallel: String(state.parallel), accel: state.accel, speedMode: state.speedMode };
     document.querySelectorAll(".segmented[data-group]").forEach((group) => {
       const g = group.dataset.group;
       group.setAttribute("aria-disabled", state.running || state.starting ? "true" : "false");
@@ -566,6 +587,10 @@
       if (key === "accel") {
         state.accel = value;
         storeSet("accel", state.accel);
+      }
+      if (key === "speedMode") {
+        state.speedMode = value;
+        storeSet("speedMode", state.speedMode);
       }
       if (key === "parallel") {
         state.parallel = value;
@@ -1054,6 +1079,8 @@
       renderPresetButtons(env.presets || { resolutions: [], bitrates: [], fps: [], parallelOptions: ["auto", "1", "2", "3", "4"] });
       const savedParallel = storeGet("parallel");
       if (savedParallel && ["auto", "1", "2", "3", "4"].includes(savedParallel)) state.parallel = savedParallel;
+      const savedSpeedMode = storeGet("speedMode");
+      if (savedSpeedMode === "balanced" || savedSpeedMode === "fast") state.speedMode = savedSpeedMode;
       state.presetsReady = true;
     }
     state.envAccel = env.accel || null;

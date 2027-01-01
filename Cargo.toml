@@ -1,6 +1,6 @@
 [package]
 name = "tvvideopro"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 rust-version = "1.100"
 description = "4K/HDR 影片转老电视可播 H.264 MP4"

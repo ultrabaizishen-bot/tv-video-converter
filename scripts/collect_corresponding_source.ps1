@@ -51,7 +51,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\licenses\GPL-3.0.txt') -Destination (Join-Path $stage 'LICENSE-GPL-3.0.txt') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\THIRD_PARTY_NOTICES.md') -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md') -Force
 
-    $archive = Join-Path $OutputDir 'TVVideoPro-3.0.1-FFmpeg-Corresponding-Source-Materials.zip'
+    $archive = Join-Path $OutputDir 'TVVideoPro-3.0.2-FFmpeg-Corresponding-Source-Materials.zip'
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
     # Binary zip is used only for hash verification; exclude it from the source archive to save ~90 MB.
     Remove-Item -LiteralPath $binZip -Force

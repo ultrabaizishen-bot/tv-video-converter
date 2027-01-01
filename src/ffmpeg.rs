@@ -44,6 +44,10 @@ pub struct MediaInfo {
     pub video_stream_index: u32,
     #[serde(default)]
     pub audio_stream_index: Option<u32>,
+    #[serde(default)]
+    pub audio_sample_rate: u32,
+    #[serde(default)]
+    pub audio_bitrate: f64,
 }
 
 impl MediaInfo {
@@ -62,7 +66,25 @@ impl MediaInfo {
         )
     }
 
+    /// 源音轨已是 AAC 立体声 48 kHz 时直接流拷贝，避免无谓转码与二次有损。
+    pub fn can_copy_audio(&self) -> bool {
+        self.has_audio
+            && self.acodec == "aac"
+            && self.channels == 2
+            && self.audio_sample_rate == 48_000
+    }
+
     pub fn to_estimate_item(&self) -> EstimateItem {
+        let audio_kbps = if !self.has_audio {
+            0.0
+        } else if self.can_copy_audio()
+            && self.audio_bitrate.is_finite()
+            && self.audio_bitrate > 0.0
+        {
+            self.audio_bitrate / 1000.0
+        } else {
+            160.0
+        };
         EstimateItem {
             duration: self.duration,
             width: self.width,
@@ -71,6 +93,7 @@ impl MediaInfo {
             fps: self.fps,
             video_bitrate: self.video_bitrate,
             has_audio: self.has_audio,
+            audio_kbps,
         }
     }
 }
@@ -105,6 +128,8 @@ pub struct Opts {
     pub outdir: String,
     pub target_size_mb: Option<f64>,
     pub max_duration_sec: Option<f64>,
+    /// balanced = 画质优先（Lanczos / x264 medium）；fast = 极速优先（bicubic / x264 faster）
+    pub speed_mode: String,
     pub libplacebo: bool,
     pub zscale: bool,
     pub tonemap: bool,
@@ -123,6 +148,7 @@ impl Default for Opts {
             outdir: String::new(),
             target_size_mb: None,
             max_duration_sec: None,
+            speed_mode: "balanced".into(),
             libplacebo: true,
             zscale: true,
             tonemap: true,
@@ -195,6 +221,14 @@ impl Opts {
             }
         };
 
+        let speed_mode = payload["speedMode"]
+            .as_str()
+            .unwrap_or("balanced")
+            .to_string();
+        if speed_mode != "balanced" && speed_mode != "fast" {
+            return Err("不支持的加速档位（仅支持 balanced 或 fast）".into());
+        }
+
         Ok(Self {
             resolution,
             bitrate,
@@ -206,6 +240,7 @@ impl Opts {
             outdir: payload["outdir"].as_str().unwrap_or("").trim().to_string(),
             target_size_mb,
             max_duration_sec,
+            speed_mode,
             libplacebo: features.libplacebo,
             zscale: features.zscale,
             tonemap: features.tonemap,
@@ -225,6 +260,10 @@ impl Opts {
 
     pub fn use_gpu(&self) -> bool {
         self.accel == "gpu"
+    }
+
+    pub fn fast(&self) -> bool {
+        self.speed_mode == "fast"
     }
 }
 
@@ -363,6 +402,19 @@ pub fn probe_with_cancel(
                 .map(|v| v * 0.95)
         })
         .unwrap_or(0.0);
+    let audio_sample_rate = audio
+        .and_then(|a| a["sample_rate"].as_str())
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| {
+            audio
+                .and_then(|a| a["sample_rate"].as_u64())
+                .map(|v| v as u32)
+        })
+        .unwrap_or(0);
+    let audio_bitrate = audio
+        .and_then(|a| a["bit_rate"].as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
 
     Ok(MediaInfo {
         path: full_path,
@@ -397,6 +449,8 @@ pub fn probe_with_cancel(
         video_bitrate: bit_rate,
         video_stream_index: video["index"].as_u64().unwrap_or(0) as u32,
         audio_stream_index: audio.and_then(|a| a["index"].as_u64()).map(|v| v as u32),
+        audio_sample_rate,
+        audio_bitrate,
     })
 }
 
@@ -673,24 +727,36 @@ pub fn next_attempt(
     }
 }
 
-fn scale_filter(plan: &MediaPlan) -> String {
+fn scale_filter(plan: &MediaPlan, fast: bool) -> String {
+    let flags = if fast { "bicubic" } else { "lanczos" };
     format!(
-        "scale={}:{}:flags=lanczos:in_color_matrix=auto:out_color_matrix=bt709:in_range=auto:out_range=tv,format=yuv420p",
+        "scale={}:{}:flags={flags}:in_color_matrix=auto:out_color_matrix=bt709:in_range=auto:out_range=tv,format=yuv420p",
         plan.width, plan.height
     )
 }
 
-fn filter_chain(info: &MediaInfo, plan: &MediaPlan, color: ColorMode) -> String {
+fn filter_chain(
+    info: &MediaInfo,
+    plan: &MediaPlan,
+    color: ColorMode,
+    fps_filter: Option<f64>,
+    fast: bool,
+) -> String {
     let mut filters = Vec::new();
     if plan.deinterlace {
         filters.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+    }
+    if let Some(fps) = fps_filter {
+        // 目标帧率低于源帧率时先降帧再缩放，避免对随后会被丢弃的帧做缩放/上传/编码。
+        filters.push(format!("fps={fps:.3}"));
     }
     match color {
         ColorMode::Placebo => {
             let mut opts = String::new();
             if plan.scale {
+                let downscaler = if fast { "bicubic" } else { "lanczos" };
                 opts.push_str(&format!(
-                    "w={}:h={}:downscaler=lanczos:",
+                    "w={}:h={}:downscaler={downscaler}:",
                     plan.width, plan.height
                 ));
             }
@@ -700,14 +766,25 @@ fn filter_chain(info: &MediaInfo, plan: &MediaPlan, color: ColorMode) -> String 
         ColorMode::Software if info.hdr => {
             filters.push("zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:p=bt709:r=tv".into());
             if plan.scale {
+                let flags = if fast { "bicubic" } else { "lanczos" };
                 filters.push(format!(
-                    "scale={}:{}:flags=lanczos",
+                    "scale={}:{}:flags={flags}",
                     plan.width, plan.height
                 ));
             }
             filters.push("format=yuv420p".into());
         }
-        _ => filters.push(scale_filter(plan)),
+        _ => {
+            // 同尺寸且源已经是 yuv420p / BT.709 tv 时不再做无意义的 swscale 往返。
+            let color_ok = info.pix_fmt == "yuv420p"
+                && info.color_space == "bt709"
+                && info.color_primaries == "bt709"
+                && info.color_transfer == "bt709"
+                && (info.color_range.is_empty() || info.color_range == "tv");
+            if plan.scale || !color_ok {
+                filters.push(scale_filter(plan, fast));
+            }
+        }
     }
     filters.join(",")
 }
@@ -758,6 +835,8 @@ fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
                         "true",
                         "-enforce_hrd",
                         "true",
+                        "-preencode",
+                        "false",
                     ]
                     .map(String::from),
                 );
@@ -796,12 +875,12 @@ fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
     v
 }
 
-fn cpu_codec_args(plan: &MediaPlan, threads: usize) -> Vec<String> {
+fn cpu_codec_args(plan: &MediaPlan, threads: usize, preset: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![
         "-c:v".into(),
         "libx264".into(),
         "-preset".into(),
-        "medium".into(),
+        preset.to_string(),
     ];
     if plan.kbps > 0 {
         v.extend([
@@ -868,7 +947,19 @@ pub fn build_candidate(
         cmd.push("-map".into());
         cmd.push("0:a:0?".into());
     }
-    cmd.extend(["-vf".into(), filter_chain(info, plan, spec.color)]);
+    // 目标帧率低于源帧率时把 fps 滤镜放到缩放前，跳过随后会被丢弃帧的缩放/编码开销。
+    let fps_down = if opts.fps != "src" {
+        opts.fps
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite() && *t > 0.0 && info.fps.is_finite() && *t + 0.01 < info.fps)
+    } else {
+        None
+    };
+    let chain = filter_chain(info, plan, spec.color, fps_down, opts.fast());
+    if !chain.is_empty() {
+        cmd.extend(["-vf".into(), chain]);
+    }
     if spec.gpu {
         let mut enc_plan = plan.clone();
         if opts.target_size_mb.is_some() && enc_plan.kbps > 0 {
@@ -878,21 +969,19 @@ pub fn build_candidate(
         }
         cmd.extend(gpu_codec_args(&accel.encoder, &enc_plan));
     } else {
-        cmd.extend(cpu_codec_args(plan, cpu_threads));
+        let preset = if opts.fast() { "faster" } else { "medium" };
+        cmd.extend(cpu_codec_args(plan, cpu_threads, preset));
     }
-    if opts.fps != "src" {
+    if opts.fps != "src" && fps_down.is_none() {
         cmd.extend(["-r".into(), opts.fps.clone()]);
+    }
+    if info.can_copy_audio() {
+        cmd.extend(["-c:a", "copy"].map(String::from));
+    } else {
+        cmd.extend(["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"].map(String::from));
     }
     cmd.extend(
         [
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
             "-colorspace",
             "bt709",
             "-color_primaries",
@@ -966,6 +1055,12 @@ pub fn verify_output(
     }
     if source.has_audio && !out.has_audio {
         return Err("源文件含音轨，但输出缺少音轨".into());
+    }
+    if source.has_audio && out.acodec != "aac" {
+        return Err(format!("输出音频编码不是 AAC：{}", out.acodec));
+    }
+    if source.has_audio && out.channels != 2 {
+        return Err(format!("输出音频声道数不是立体声：{}", out.channels));
     }
     Ok(out)
 }
@@ -1210,13 +1305,11 @@ pub fn classify_failure(stderr: &str, _code: i32, timed_out: bool) -> FailureKin
     FailureKind::Verify
 }
 
-pub fn adaptive_parallel(hdr_count: usize, sdr_count: usize, gpu: bool, logical: usize) -> usize {
+pub fn adaptive_parallel(_hdr_count: usize, _sdr_count: usize, gpu: bool, logical: usize) -> usize {
     if gpu {
-        if hdr_count > 0 && hdr_count >= sdr_count {
-            2
-        } else {
-            3
-        }
+        // 实测 4K60 SDR 单路已占用约 60% CPU；GPU 并发 2/3 路聚合吞吐差距 <3% 且 3 路更吃内存，
+        // 因此默认选 2 路，兼顾批处理吞吐与内存/延迟。
+        2
     } else if logical >= 12 {
         4
     } else if logical >= 8 {
@@ -1254,6 +1347,8 @@ mod tests {
             video_bitrate: 30_000_000.0,
             video_stream_index: 0,
             audio_stream_index: Some(1),
+            audio_sample_rate: 48_000,
+            audio_bitrate: 128_000.0,
         }
     }
 
@@ -1327,6 +1422,13 @@ mod tests {
                     .any(|w| w[0] == "-bufsize" && w[1].ends_with('k')),
                 "{enc} -bufsize must end with k"
             );
+            if enc == "h264_amf" {
+                assert!(
+                    args.windows(2)
+                        .any(|w| w[0] == "-preencode" && w[1] == "false"),
+                    "AMF CBR should disable pre-encode analysis"
+                );
+            }
         }
     }
 
@@ -1370,6 +1472,158 @@ mod tests {
         let expected_enc_kbps = ((raw as f64 * 0.92).round() as u32).max(300).to_string() + "k";
         let b_pos = args.iter().position(|a| a == "-b:v").unwrap();
         assert_eq!(args[b_pos + 1], expected_enc_kbps);
+    }
+
+    fn sdr_info_60fps() -> MediaInfo {
+        let mut info = sample_info();
+        info.hdr = false;
+        info.pix_fmt = "yuv420p".into();
+        info.color_space = "bt709".into();
+        info.color_primaries = "bt709".into();
+        info.color_transfer = "bt709".into();
+        info.color_range = "tv".into();
+        info.fps = 59.9994;
+        info.audio_bitrate = 125_353.0;
+        info
+    }
+
+    #[test]
+    fn fps_down_precedes_scale_and_aac_source_is_copied() {
+        let info = sdr_info_60fps();
+        let opts = Opts {
+            resolution: "1080".into(),
+            fps: "30".into(),
+            ..Default::default()
+        };
+        let plan = build_plan(&info, &opts).unwrap();
+        assert_eq!(plan.out_fps, 30.0);
+        assert!(info.can_copy_audio());
+        let args = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &plan,
+            initial_attempt(&info, &opts),
+            RenderTarget {
+                cpu_threads: 4,
+                path: Path::new("out.mp4"),
+            },
+        );
+        let vf = args.iter().position(|a| a == "-vf").unwrap();
+        let chain = &args[vf + 1];
+        assert!(chain.starts_with("fps=30.000,"), "{chain}");
+        assert!(
+            chain.find("fps=30.000").unwrap() < chain.find("scale=1920:1080").unwrap(),
+            "{chain}"
+        );
+        assert!(chain.contains("flags=lanczos"));
+        assert!(
+            !args.iter().any(|a| a == "-r"),
+            "fps filter already converts frame rate"
+        );
+        let ca = args.iter().position(|a| a == "-c:a").unwrap();
+        assert_eq!(args[ca + 1], "copy");
+        let preset = args.iter().position(|a| a == "-preset").unwrap();
+        assert_eq!(args[preset + 1], "medium");
+    }
+
+    #[test]
+    fn fast_mode_switches_scale_and_x264_preset_and_rejects_unknown() {
+        let info = sdr_info_60fps();
+        let opts = Opts {
+            resolution: "1080".into(),
+            speed_mode: "fast".into(),
+            ..Default::default()
+        };
+        let plan = build_plan(&info, &opts).unwrap();
+        let gpu = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &plan,
+            AttemptSpec {
+                gpu: true,
+                color: ColorMode::Sdr,
+            },
+            RenderTarget {
+                cpu_threads: 4,
+                path: Path::new("out.mp4"),
+            },
+        );
+        let gvf = gpu.iter().position(|a| a == "-vf").unwrap();
+        assert!(gpu[gvf + 1].contains("flags=bicubic"), "{}", gpu[gvf + 1]);
+        let cpu = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &plan,
+            AttemptSpec {
+                gpu: false,
+                color: ColorMode::Sdr,
+            },
+            RenderTarget {
+                cpu_threads: 4,
+                path: Path::new("out.mp4"),
+            },
+        );
+        let preset = cpu.iter().position(|a| a == "-preset").unwrap();
+        assert_eq!(cpu[preset + 1], "faster");
+        let bad = serde_json::json!({"speedMode": "turbo"});
+        assert!(Opts::from_payload(&bad, &Features::default(), true).is_err());
+    }
+
+    #[test]
+    fn same_size_bt709_yuv420p_skips_redundant_scale() {
+        let info = sdr_info_60fps();
+        let opts = Opts {
+            resolution: "2160".into(),
+            ..Default::default()
+        };
+        let plan = build_plan(&info, &opts).unwrap();
+        assert!(!plan.scale);
+        let args = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &plan,
+            AttemptSpec {
+                gpu: true,
+                color: ColorMode::Sdr,
+            },
+            RenderTarget {
+                cpu_threads: 4,
+                path: Path::new("out.mp4"),
+            },
+        );
+        assert!(
+            !args.iter().any(|a| a == "-vf"),
+            "同尺寸 BT.709 yuv420p 不应插入冗余 scale"
+        );
+    }
+
+    #[test]
+    fn audio_copy_requires_aac_stereo_48k() {
+        let mut info = sample_info();
+        assert!(info.can_copy_audio());
+        info.channels = 1;
+        assert!(!info.can_copy_audio());
+        info.channels = 2;
+        info.audio_sample_rate = 44_100;
+        assert!(!info.can_copy_audio());
+        info.audio_sample_rate = 48_000;
+        info.acodec = "mp3".into();
+        assert!(!info.can_copy_audio());
+    }
+
+    #[test]
+    fn adaptive_parallel_gpu_defaults_to_two_streams() {
+        assert_eq!(adaptive_parallel(0, 8, true, 16), 2);
+        assert_eq!(adaptive_parallel(4, 0, true, 16), 2);
+        assert_eq!(adaptive_parallel(0, 8, false, 16), 4);
     }
 
     #[test]

@@ -25,6 +25,14 @@ assert.equal(fpsChangedFixed.estimated_bytes, fixedA.estimated_bytes);
 // 无音轨不应再强加 160 kbps 音频。
 const noAudio = E.estimateFiles([{ ...item, has_audio: false }], base);
 assert.ok(noAudio.estimated_bytes < fixedA.estimated_bytes);
+// AAC 直拷时使用源音轨码率估算（audio_kbps 低于 160 时预计体积更小，目标容量下反算视频码率更高）。
+const srcAudio = E.estimateFiles([{ ...item, audio_kbps: 125.353 }], base);
+const defaultAudio = E.estimateFiles([{ ...item, audio_kbps: 0 }], base);
+assert.ok(srcAudio.estimated_bytes < defaultAudio.estimated_bytes);
+const targetItemSrcAudio = E.estimateFiles([{ ...item, audio_kbps: 125 }], { ...base, targetSizeMB: 1800 });
+const targetItemDefault = E.estimateFiles([{ ...item, audio_kbps: 0 }], { ...base, targetSizeMB: 1800 });
+assert.ok(targetItemSrcAudio.files[0].video_kbps > targetItemDefault.files[0].video_kbps);
+assert.ok(targetItemSrcAudio.estimated_bytes <= 1.8e9 && targetItemDefault.estimated_bytes <= 1.8e9);
 // CRF/自动档下降低分辨率和降低帧率必须降低估算。
 const crf1080 = E.estimateFiles([item], { ...base, bitrate: "auto" });
 const crf720 = E.estimateFiles([item], { ...base, bitrate: "auto", resolution: "720" });

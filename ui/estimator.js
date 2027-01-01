@@ -62,12 +62,18 @@
     }
   }
 
+  function audioKbpsOf(item) {
+    if (!item || !item.has_audio) return 0;
+    const ak = Number(item.audio_kbps);
+    return Number.isFinite(ak) && ak > 0 ? ak : 160;
+  }
+
   function videoKbpsForItem(item, opts) {
     if (!(Number.isFinite(item.duration) && item.duration >= 0)) throw new Error("输入文件时长无效");
     if (opts.targetSizeMB !== null) {
       if (item.duration <= 0) throw new Error("目标容量反算码率需要已知文件时长");
       const targetBytes = opts.targetSizeMB * 1000000;
-      const audioBytes = (item.has_audio ? 160000 : 0) * item.duration / 8;
+      const audioBytes = audioKbpsOf(item) * 1000 * item.duration / 8;
       const avail = targetBytes / 1.02 - audioBytes;
       const raw = avail * 8 / item.duration / 1000;
       const kbps = Math.min(40000, Math.max(300, Math.floor(raw)));
@@ -98,7 +104,7 @@
     let total = 0, lowTotal = 0, highTotal = 0, weighted = 0, totalDur = 0;
     const files = items.map((item) => {
       const r = videoKbpsForItem(item, opts);
-      const audioKbps = item.has_audio ? 160 : 0;
+      const audioKbps = audioKbpsOf(item);
       const bytesF = (r.kbps + audioKbps) * 1000 * item.duration / 8 * 1.02;
       let lo = 1, hi = 1;
       if (mode === "target") { lo = 0.90; hi = 1.12; }
