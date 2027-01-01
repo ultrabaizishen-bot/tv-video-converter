@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="34" viewBox="0 0 660 34" role="img" aria-label="TVVideoPro v3.0.3 Windows Rust WebView2 MIT FFmpeg GPLv3">
+  <g font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">
+    <rect x="1" y="4" width="112" height="26" rx="13" fill="#1a73e8"/>
+    <text x="57" y="21.5" fill="#ffffff">版本 v3.0.3</text>
+    <rect x="121" y="4" width="166" height="26" rx="13" fill="#334155"/>
+    <text x="204" y="21.5" fill="#ffffff">Windows 10/11 x64</text>
+    <rect x="295" y="4" width="178" height="26" rx="13" fill="#0f766e"/>
+    <text x="384" y="21.5" fill="#ffffff">Rust 1.100 · WebView2</text>
+    <rect x="481" y="4" width="178" height="26" rx="13" fill="#b45309"/>
+    <text x="570" y="21.5" fill="#ffffff">MIT + FFmpeg GPLv3</text>
+  </g>
+</svg>

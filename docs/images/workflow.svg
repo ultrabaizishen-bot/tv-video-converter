@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="232" viewBox="0 0 1160 232" role="img" aria-label="TVVideoPro 工作流程：添加文件、探测与预检、并发转码、严格硬校验、原子落盘">
+  <defs>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1158" height="230" rx="18" fill="#f8fafc" stroke="#e2e8f0"/>
+  <g font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">
+    <!-- Step 1 -->
+    <g filter="url(#shadow)">
+      <rect x="26" y="38" width="198" height="146" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+      <rect x="26" y="38" width="198" height="6" rx="3" fill="#1a73e8"/>
+      <circle cx="52" cy="74" r="15" fill="#e8f0fe"/>
+      <text x="52" y="79" text-anchor="middle" font-size="14" font-weight="700" fill="#1a73e8">1</text>
+      <text x="78" y="79" font-size="16" font-weight="700" fill="#0f172a">添加文件</text>
+      <text x="44" y="119" font-size="12" fill="#475569">按钮 / 文件夹 / 批量添加</text>
+      <text x="44" y="141" font-size="12" fill="#64748b">mp4 · mkv · mov · ts 等</text>
+      <text x="44" y="163" font-size="12" fill="#64748b">逐文件自定义输出名</text>
+    </g>
+    <line x1="228" y1="111" x2="254" y2="111" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+    <!-- Step 2 -->
+    <g filter="url(#shadow)">
+      <rect x="262" y="38" width="198" height="146" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+      <rect x="262" y="38" width="198" height="6" rx="3" fill="#0f766e"/>
+      <circle cx="288" cy="74" r="15" fill="#dcfce7"/>
+      <text x="288" y="79" text-anchor="middle" font-size="14" font-weight="700" fill="#0f766e">2</text>
+      <text x="314" y="79" font-size="16" font-weight="700" fill="#0f172a">探测与预检</text>
+      <text x="280" y="119" font-size="12" fill="#475569">时长 · 分辨率 · HDR · 音轨</text>
+      <text x="280" y="141" font-size="12" fill="#64748b">输出目录可写 · 磁盘空间</text>
+      <text x="280" y="163" font-size="12" fill="#64748b">FAT32 单文件上限检查</text>
+    </g>
+    <line x1="464" y1="111" x2="490" y2="111" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+    <!-- Step 3 -->
+    <g filter="url(#shadow)">
+      <rect x="498" y="38" width="198" height="146" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+      <rect x="498" y="38" width="198" height="6" rx="3" fill="#7c3aed"/>
+      <circle cx="524" cy="74" r="15" fill="#f3e8ff"/>
+      <text x="524" y="79" text-anchor="middle" font-size="14" font-weight="700" fill="#7c3aed">3</text>
+      <text x="550" y="79" font-size="16" font-weight="700" fill="#0f172a">并发转码</text>
+      <text x="516" y="119" font-size="12" fill="#475569">实时 ETA · 0.1% 进度</text>
+      <text x="516" y="141" font-size="12" fill="#64748b">GPU/CPU 自动回退</text>
+      <text x="516" y="163" font-size="12" fill="#64748b">均衡 / 极速档 · 先降帧再缩放</text>
+    </g>
+    <line x1="700" y1="111" x2="726" y2="111" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+    <!-- Step 4 -->
+    <g filter="url(#shadow)">
+      <rect x="734" y="38" width="198" height="146" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+      <rect x="734" y="38" width="198" height="6" rx="3" fill="#b45309"/>
+      <circle cx="760" cy="74" r="15" fill="#fef3c7"/>
+      <text x="760" y="79" text-anchor="middle" font-size="14" font-weight="700" fill="#b45309">4</text>
+      <text x="786" y="79" font-size="16" font-weight="700" fill="#0f172a">严格硬校验</text>
+      <text x="752" y="119" font-size="12" fill="#475569">H.264 · yuv420p · BT.709</text>
+      <text x="752" y="141" font-size="12" fill="#64748b">尺寸 · 帧率 · 时长 · 音轨</text>
+      <text x="752" y="163" font-size="12" fill="#64748b">任一不符即判失败并回退</text>
+    </g>
+    <line x1="936" y1="111" x2="962" y2="111" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+    <!-- Step 5 -->
+    <g filter="url(#shadow)">
+      <rect x="970" y="38" width="166" height="146" rx="16" fill="#ffffff" stroke="#dbe4f0"/>
+      <rect x="970" y="38" width="166" height="6" rx="3" fill="#15803d"/>
+      <circle cx="996" cy="74" r="15" fill="#dcfce7"/>
+      <text x="996" y="79" text-anchor="middle" font-size="14" font-weight="700" fill="#15803d">5</text>
+      <text x="1022" y="79" font-size="16" font-weight="700" fill="#0f172a">原子落盘</text>
+      <text x="988" y="119" font-size="12" fill="#475569">.part 临时文件提交</text>
+      <text x="988" y="141" font-size="12" fill="#64748b">校验通过后原子改名</text>
+      <text x="988" y="163" font-size="12" fill="#64748b">取消/失败零残片</text>
+    </g>
+    <text x="580" y="214" text-anchor="middle" font-size="12.5" fill="#64748b">全程实时 ETA · 取消即停并回收子进程 · 输出目录不留残片 · 可移动盘本地暂存后分块写入</text>
+  </g>
+</svg>
