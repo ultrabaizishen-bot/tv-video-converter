@@ -197,7 +197,7 @@ pub fn estimate_files(
         let audio_kbps = if item.has_audio { 160.0 } else { 0.0 };
         let bytes_f = (kbps as f64 + audio_kbps) * 1000.0 * item.duration / 8.0 * 1.02;
         let (lo_f, hi_f) = match mode {
-            "target" => (0.94, 1.0),
+            "target" => (0.90, 1.12),
             "fixed" if is_gpu => (0.90, 1.10),
             "fixed" => (0.95, 1.05),
             _ if is_gpu => (0.60, 1.60),

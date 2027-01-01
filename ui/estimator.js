@@ -70,7 +70,7 @@
       const audioBytes = (item.has_audio ? 160000 : 0) * item.duration / 8;
       const avail = targetBytes / 1.02 - audioBytes;
       const raw = avail * 8 / item.duration / 1000;
-      const kbps = Math.round(Math.min(40000, Math.max(300, Math.floor(raw))));
+      const kbps = Math.min(40000, Math.max(300, Math.floor(raw)));
       return { kbps, feasible: raw >= 300 };
     }
     if (opts.bitrate !== "auto") {
@@ -101,7 +101,7 @@
       const audioKbps = item.has_audio ? 160 : 0;
       const bytesF = (r.kbps + audioKbps) * 1000 * item.duration / 8 * 1.02;
       let lo = 1, hi = 1;
-      if (mode === "target") { lo = 0.94; hi = 1; }
+      if (mode === "target") { lo = 0.90; hi = 1.12; }
       else if (mode === "fixed") { lo = isGpu ? 0.90 : 0.95; hi = isGpu ? 1.10 : 1.05; }
       else { lo = isGpu ? 0.60 : 0.65; hi = isGpu ? 1.60 : 1.50; }
       const bytes = Math.round(bytesF);

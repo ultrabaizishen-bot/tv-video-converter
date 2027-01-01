@@ -1770,8 +1770,8 @@ pub fn preview_plan(app: &Shared, payload: &Value) -> Value {
     json!({"ok": true, "items": items})
 }
 
-pub fn estimate(_app: &Shared, payload: &Value) -> Value {
-    let opts = match Opts::from_payload(payload, &_app.features, true) {
+pub fn estimate(app: &Shared, payload: &Value) -> Value {
+    let opts = match Opts::from_payload(payload, &app.features, true) {
         Ok(o) => o,
         Err(e) => return json!({"ok": false, "error": e}),
     };
@@ -1784,10 +1784,23 @@ pub fn estimate(_app: &Shared, payload: &Value) -> Value {
             }
         }
     } else if let Some(arr) = payload["items"].as_array() {
-        for v in arr {
+        for (i, v) in arr.iter().enumerate() {
             if let Ok(m) = serde_json::from_value::<MediaInfo>(v.clone()) {
                 items.push(m.to_estimate_item());
+                continue;
             }
+            if let Some(path) = v["path"].as_str().filter(|s| !s.trim().is_empty()) {
+                match app.probe_one_cached(path, None) {
+                    Ok(m) => {
+                        items.push(m.to_estimate_item());
+                        continue;
+                    }
+                    Err(e) => {
+                        return json!({"ok": false, "error": format!("第 {} 个文件探测失败：{e}", i + 1)})
+                    }
+                }
+            }
+            return json!({"ok": false, "error": format!("第 {} 个估算项缺少有效的媒体参数或文件路径", i + 1)});
         }
     }
     match estimate::estimate_files(&items, &opts.to_estimate_options()) {
@@ -1813,6 +1826,36 @@ pub fn choose_best_parallel(results: &[(usize, f64)]) -> Option<usize> {
         .min()
 }
 
+/// 把完整编码命令改写为输出到 null 的纯测速参数：
+/// 成对移除 -movflags / -progress / -t 及其参数值，避免残留孤立标志吞掉后续参数或产生重复输出目标。
+fn null_bench_args(full_cmd: &[String], sample_sec: f64) -> Vec<String> {
+    let mut out = Vec::with_capacity(full_cmd.len());
+    let mut skip_next = false;
+    for arg in full_cmd
+        .iter()
+        .skip(1)
+        .take(full_cmd.len().saturating_sub(2))
+    {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-movflags" | "-progress" | "-t") {
+            skip_next = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out.extend([
+        "-t".into(),
+        format!("{sample_sec:.3}"),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
+    out
+}
+
 pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
     let Some(first_path) = payload["path"].as_str() else {
         return json!({"ok": false, "error": "缺少用于测速的样本文件"});
@@ -1830,90 +1873,46 @@ pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
         Ok(p) => p,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    let sample_sec = info.duration.clamp(0.5, 1.5);
-    let mut base = ffmpeg::build_candidate(
-        &app.ffmpeg,
-        &info,
-        &opts,
-        &accel_now,
-        &plan,
-        ffmpeg::initial_attempt(&info, &opts),
-        ffmpeg::RenderTarget {
-            cpu_threads: accel_now.cpu_logical,
-            path: Path::new("null-out"),
-        },
-    );
-    // 改为 lavfi/文件片段输出到 null，不写磁盘文件。
-    base.truncate(base.len() - 1);
-    base.retain(|a| a != "+faststart");
-    base.extend([
-        "-t".into(),
-        format!("{sample_sec:.2}"),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
-    ]);
+    let sample_sec = if info.duration.is_finite() && info.duration > 0.0 {
+        info.duration.clamp(2.0, 4.0)
+    } else {
+        4.0
+    };
 
-    let mut candidates = vec![1usize, 2, 3];
-    candidates.sort_unstable();
-    candidates.dedup();
+    let candidates = [1usize, 2, 3];
     let mut results = Vec::new();
     for n in candidates {
         let started = std::time::Instant::now();
         let mut threads = Vec::new();
         for _ in 0..n {
-            let args = base.clone();
+            let threads_per = (accel_now.cpu_logical / n).max(2);
+            let mut opts_n = opts.clone();
+            opts_n.parallel = n as u8;
+            let plan_n = ffmpeg::build_plan(&info, &opts_n).unwrap_or_else(|_| plan.clone());
+            let cmd = ffmpeg::build_candidate(
+                &app.ffmpeg,
+                &info,
+                &opts_n,
+                &accel_now,
+                &plan_n,
+                ffmpeg::initial_attempt(&info, &opts_n),
+                ffmpeg::RenderTarget {
+                    cpu_threads: threads_per,
+                    path: Path::new("null-out"),
+                },
+            );
+            let args = null_bench_args(&cmd, sample_sec);
             let ffmpeg_exe = app.ffmpeg.clone();
-            let mut opts_base = opts.clone();
-            if !opts_base.use_gpu() {
-                // 固定每路线程预算，避免多路 x264 超额订阅。
-                let threads_per = (accel_now.cpu_logical / n).max(2);
-                opts_base.parallel = n as u8;
-                let plan_for_n =
-                    ffmpeg::build_plan(&info, &opts_base).unwrap_or_else(|_| plan.clone());
-                let mut rebuilt = ffmpeg::build_candidate(
+            threads.push(std::thread::spawn(move || {
+                run_process(
                     &ffmpeg_exe,
-                    &info,
-                    &opts_base,
-                    &accel_now,
-                    &plan_for_n,
-                    ffmpeg::initial_attempt(&info, &opts_base),
-                    ffmpeg::RenderTarget {
-                        cpu_threads: threads_per,
-                        path: Path::new("null-out"),
+                    &args,
+                    ProcessConfig {
+                        timeout: Duration::from_secs(90),
+                        ..Default::default()
                     },
-                );
-                rebuilt.truncate(rebuilt.len() - 1);
-                rebuilt.retain(|a| a != "+faststart");
-                rebuilt.extend([
-                    "-t".into(),
-                    format!("{sample_sec:.2}"),
-                    "-f".into(),
-                    "null".into(),
-                    "-".into(),
-                ]);
-                threads.push(std::thread::spawn(move || {
-                    run_process(
-                        &ffmpeg_exe,
-                        &rebuilt[1..],
-                        ProcessConfig {
-                            timeout: Duration::from_secs(90),
-                            ..Default::default()
-                        },
-                    )
-                }));
-            } else {
-                threads.push(std::thread::spawn(move || {
-                    run_process(
-                        &ffmpeg_exe,
-                        &args[1..],
-                        ProcessConfig {
-                            timeout: Duration::from_secs(90),
-                            ..Default::default()
-                        },
-                    )
-                }));
-            }
+                )
+            }));
         }
         let ok = threads.into_iter().all(|h| {
             h.join()
@@ -1930,7 +1929,11 @@ pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
         Some(best) => json!({
             "ok": true,
             "parallel": best,
-            "results": results.iter().map(|(n, fps)| json!({"parallel": n, "fps": (fps * 10.0).round() / 10.0})).collect::<Vec<_>>(),
+            "results": results.iter().map(|(n, speed_x)| json!({
+                "parallel": n,
+                "speed_x": (speed_x * 100.0).round() / 100.0,
+                "fps": (plan.out_fps * speed_x * 10.0).round() / 10.0,
+            })).collect::<Vec<_>>(),
         }),
         None => json!({"ok": false, "error": "测速样本未能完成转码，保持当前并发设置"}),
     }
@@ -1965,5 +1968,40 @@ mod tests {
         let results = [(1, 50.0), (2, 98.0), (3, 99.0)];
         assert_eq!(choose_best_parallel(&results), Some(2));
         assert_eq!(choose_best_parallel(&[]), None);
+    }
+
+    #[test]
+    fn null_bench_args_strip_pairs_and_leave_single_output() {
+        let full = vec![
+            "ffmpeg".into(),
+            "-i".into(),
+            "in.mp4".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
+            "-t".into(),
+            "10.000".into(),
+            "-c:v".into(),
+            "h264_amf".into(),
+            "out.mp4".into(),
+        ];
+        let args = null_bench_args(&full, 2.0);
+        assert_eq!(args.iter().filter(|a| *a == "-t").count(), 1);
+        assert!(!args.iter().any(|a| a == "-movflags"
+            || a == "+faststart"
+            || a == "-progress"
+            || a == "pipe:1"
+            || a == "out.mp4"
+            || a == "10.000"));
+        let expected_tail = vec![
+            "-t".to_string(),
+            "2.000".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ];
+        assert_eq!(&args[args.len() - 5..], expected_tail.as_slice());
     }
 }

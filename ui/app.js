@@ -5,6 +5,24 @@
   const api = () => window.pywebview.api;
   const E = () => window.TVEstimator;
 
+  // NavigateToString 产生的 about:blank 页面在 Chromium 中默认禁止 localStorage（抛 SecurityError）。
+  // 持久化设置必须走安全包装：存储不可用时只是不记忆偏好，绝不能中断初始化或转码。
+  function storeGet(key) {
+    try {
+      return window.localStorage ? window.localStorage.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function storeSet(key, value) {
+    try {
+      if (window.localStorage) window.localStorage.setItem(key, String(value));
+    } catch (_) {
+      // 忽略存储受限或配额异常
+    }
+  }
+
   const state = {
     files: [],
     resolution: "1080",
@@ -244,7 +262,7 @@
       estRange.textContent = summary.mode === "crf"
         ? `参考区间 ${E().formatSize(summary.low_bytes)} – ${E().formatSize(summary.high_bytes)}`
         : summary.mode === "target"
-          ? (anyInfeasible ? "部分文件目标过小（低于最低码率）" : `目标模式 · 预计落在区间下沿附近`)
+          ? (anyInfeasible ? "部分文件目标过小（低于最低码率）" : `目标参考区间 ${E().formatSize(summary.low_bytes)} – ${E().formatSize(summary.high_bytes)}`)
           : `参考区间 ${E().formatSize(summary.low_bytes)} – ${E().formatSize(summary.high_bytes)}`;
       estRange.classList.toggle("estimate-warn", anyInfeasible || summary.files.some((f) => f.high_bytes > E().FAT32_SAFE_BYTES));
       const parallelText = state.parallel === "auto" ? "自动" : state.parallel;
@@ -547,11 +565,11 @@
       if (key === "fps") state.fps = value;
       if (key === "accel") {
         state.accel = value;
-        localStorage.setItem("accel", state.accel);
+        storeSet("accel", state.accel);
       }
       if (key === "parallel") {
         state.parallel = value;
-        localStorage.setItem("parallel", state.parallel);
+        storeSet("parallel", state.parallel);
       }
       invalidatePreviews();
       updateEstimate();
@@ -582,7 +600,7 @@
 
   $("outdir").addEventListener("input", (event) => {
     state.outdir = event.target.value;
-    localStorage.setItem("outdir", state.outdir.trim());
+    storeSet("outdir", state.outdir.trim());
     validateAllNames();
     invalidatePreviews();
     refreshNameValidationUi();
@@ -758,7 +776,7 @@
       if (dir) {
         state.outdir = dir;
         $("outdir").value = dir;
-        localStorage.setItem("outdir", dir);
+        storeSet("outdir", dir);
         invalidatePreviews();
         updateEstimate();
         schedulePreview();
@@ -978,8 +996,13 @@
       const res = await api().recommend_parallel(req);
       if (res && res.ok) {
         state.parallel = String(res.parallel);
-        localStorage.setItem("parallel", state.parallel);
-        const detail = (res.results || []).map((r) => `${r.parallel} 路: ${Number(r.fps).toFixed(1)} fps`).join(" · ");
+        storeSet("parallel", state.parallel);
+        const detail = (res.results || []).map((r) => {
+          const speed = Number(r.speed_x);
+          return Number.isFinite(speed) && speed > 0
+            ? `并发 ${r.parallel}：${speed.toFixed(2)}× 实时`
+            : `并发 ${r.parallel}：${Number(r.fps).toFixed(1)} fps`;
+        }).join(" · ");
         $("parallelBenchHint").textContent = `${detail} → 已选择吞吐较优且更省内存的并发 ${state.parallel}`;
         setBanner("");
         updateEstimate();
@@ -1029,13 +1052,13 @@
     }
     if (!state.presetsReady) {
       renderPresetButtons(env.presets || { resolutions: [], bitrates: [], fps: [], parallelOptions: ["auto", "1", "2", "3", "4"] });
-      const savedParallel = localStorage.getItem("parallel");
+      const savedParallel = storeGet("parallel");
       if (savedParallel && ["auto", "1", "2", "3", "4"].includes(savedParallel)) state.parallel = savedParallel;
       state.presetsReady = true;
     }
     state.envAccel = env.accel || null;
     state.accelPending = !!env.accelPending;
-    const savedAccel = localStorage.getItem("accel");
+    const savedAccel = storeGet("accel");
 
     if (state.accelPending) {
       $("accelHint").textContent = "正在后台检测硬件编码器（NVENC / QSV / AMF）… CPU 编码可立即使用。";
@@ -1068,14 +1091,14 @@
   }
 
   window.addEventListener("pywebviewready", async () => {
-    const savedOut = localStorage.getItem("outdir");
-    if (savedOut) {
-      state.outdir = savedOut;
-      $("outdir").value = savedOut;
-    }
-    renderFiles();
-    updateEstimate();
     try {
+      const savedOut = storeGet("outdir");
+      if (savedOut) {
+        state.outdir = savedOut;
+        $("outdir").value = savedOut;
+      }
+      renderFiles();
+      updateEstimate();
       const env = await api().env();
       applyEnv(env, true);
       schedulePreview();

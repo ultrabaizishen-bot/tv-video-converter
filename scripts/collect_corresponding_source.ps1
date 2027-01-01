@@ -53,7 +53,7 @@ try {
 
     $archive = Join-Path $OutputDir 'TVVideoPro-3.0.1-FFmpeg-Corresponding-Source-Materials.zip'
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-    # 二进制 zip 仅用于哈希核验，不重复塞进源码材料包，避免多打包约 90 MB。
+    # Binary zip is used only for hash verification; exclude it from the source archive to save ~90 MB.
     Remove-Item -LiteralPath $binZip -Force
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -CompressionLevel Optimal
     Write-Host "Source materials archive created: $archive"

@@ -484,33 +484,31 @@ pub fn detect_accel(ffmpeg: &Path) -> Accel {
             .unwrap_or(4),
         ..Default::default()
     };
-    let Ok(out) = run_capture(
-        ffmpeg,
-        &["-hide_banner".into(), "-encoders".into()],
-        Duration::from_secs(12),
-    ) else {
-        return accel;
-    };
-    if !out.success() {
-        return accel;
-    }
-    let text = out.stdout_text();
     let candidates = [
         ("h264_nvenc", "NVIDIA NVENC"),
         ("h264_qsv", "Intel QuickSync"),
         ("h264_amf", "AMD AMF"),
     ];
-    for (name, label) in candidates {
-        if list_has_token(&text, name) {
+    // 并行实编探针，且只把真正试编成功的编码器放入 available（避免按编译列表虚报 NVENC/QSV）。
+    // 优先级仍按 NVENC > QSV > AMF 顺序在结果中挑选。
+    let results: Vec<(&str, &str, bool)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(name, label)| scope.spawn(move || (*name, *label, encoder_works(ffmpeg, name))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(("", "", false)))
+            .collect()
+    });
+    for (name, label, works) in results {
+        if works {
             accel.available.insert(name.to_string(), label.to_string());
-        }
-    }
-    for (name, label) in candidates {
-        if accel.available.contains_key(name) && encoder_works(ffmpeg, name) {
-            accel.encoder = name.to_string();
-            accel.label = label.to_string();
-            accel.gpu = true;
-            break;
+            if !accel.gpu {
+                accel.encoder = name.to_string();
+                accel.label = label.to_string();
+                accel.gpu = true;
+            }
         }
     }
     accel
@@ -579,6 +577,8 @@ pub fn build_plan(info: &MediaInfo, opts: &Opts) -> Result<MediaPlan, String> {
     } else {
         0
     };
+    // 注：目标容量的编码侧安全余量放在 build_candidate 生成 -b:v 时施加，
+    // 使 plan.kbps 与估算、自动文件名中的码率标记保持一致。
     let vbv = if kbps > 0 {
         (kbps as u64 * 12).div_ceil(10).min(u32::MAX as u64) as u32
     } else {
@@ -719,9 +719,11 @@ fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
         "h264_nvenc" => {
             v.extend(["-c:v", "h264_nvenc", "-preset", "p5"].map(String::from));
             if kbps > 0 {
-                let b = kbps.to_string();
+                let b = format!("{kbps}k");
+                let max_b = format!("{}k", kbps.saturating_mul(12) / 10);
                 v.extend(
-                    ["-rc", "vbr", "-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from),
+                    ["-rc", "vbr", "-b:v", b.as_str(), "-maxrate", max_b.as_str()]
+                        .map(String::from),
                 );
                 v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
             } else {
@@ -732,7 +734,7 @@ fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
         "h264_qsv" => {
             v.extend(["-c:v", "h264_qsv"].map(String::from));
             if kbps > 0 {
-                let b = kbps.to_string();
+                let b = format!("{kbps}k");
                 v.extend(["-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from));
                 v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
             } else {
@@ -742,9 +744,22 @@ fn gpu_codec_args(encoder: &str, plan: &MediaPlan) -> Vec<String> {
         _ => {
             v.extend(["-c:v", "h264_amf", "-quality", "balanced"].map(String::from));
             if kbps > 0 {
-                let b = kbps.to_string();
+                let b = format!("{kbps}k");
+                // 开启 HRD 与 CBR 填充，确保低动态场景也贴近目标码率（否则 AMF CBR 会显著欠码率）。
                 v.extend(
-                    ["-rc", "cbr", "-b:v", b.as_str(), "-maxrate", b.as_str()].map(String::from),
+                    [
+                        "-rc",
+                        "cbr",
+                        "-b:v",
+                        b.as_str(),
+                        "-maxrate",
+                        b.as_str(),
+                        "-filler_data",
+                        "true",
+                        "-enforce_hrd",
+                        "true",
+                    ]
+                    .map(String::from),
                 );
                 v.extend(["-bufsize".into(), format!("{}k", kbps.saturating_mul(2))]);
             } else {
@@ -855,7 +870,13 @@ pub fn build_candidate(
     }
     cmd.extend(["-vf".into(), filter_chain(info, plan, spec.color)]);
     if spec.gpu {
-        cmd.extend(gpu_codec_args(&accel.encoder, plan));
+        let mut enc_plan = plan.clone();
+        if opts.target_size_mb.is_some() && enc_plan.kbps > 0 {
+            // 实测 AMF 目标容量编码在低目标码率档的全片平均码率比计划值高约 10%–11%，
+            // 编码参数预留 8% 余量，使最终整文件体积收敛到目标附近。
+            enc_plan.kbps = ((enc_plan.kbps as f64 * 0.92).round() as u32).max(300);
+        }
+        cmd.extend(gpu_codec_args(&accel.encoder, &enc_plan));
     } else {
         cmd.extend(cpu_codec_args(plan, cpu_threads));
     }
@@ -1276,6 +1297,79 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "-color_trc" && w[1] == "bt709"));
+    }
+
+    #[test]
+    fn gpu_fixed_bitrate_args_use_kbps_suffix() {
+        let plan = MediaPlan {
+            width: 1920,
+            height: 1080,
+            out_fps: 60.0,
+            level: "4.2".into(),
+            kbps: 8000,
+            crf: 21,
+            scale: true,
+            deinterlace: false,
+            expected_duration: 10.0,
+        };
+        for enc in ["h264_amf", "h264_nvenc", "h264_qsv"] {
+            let args = gpu_codec_args(enc, &plan);
+            let b_pos = args.iter().position(|a| a == "-b:v").unwrap();
+            assert_eq!(args[b_pos + 1], "8000k", "{enc} -b:v must carry kbps unit");
+            if let Some(m_pos) = args.iter().position(|a| a == "-maxrate") {
+                assert!(
+                    args[m_pos + 1].ends_with('k'),
+                    "{enc} -maxrate must end with k"
+                );
+            }
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "-bufsize" && w[1].ends_with('k')),
+                "{enc} -bufsize must end with k"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_target_codec_args_apply_margin_while_plan_keeps_target() {
+        let mut info = sample_info();
+        info.duration = 1781.61;
+        info.has_audio = true;
+        let opts = Opts {
+            resolution: "1080".into(),
+            bitrate: "auto".into(),
+            target_size_mb: Some(200.0),
+            accel: "gpu".into(),
+            ..Default::default()
+        };
+        let raw =
+            estimate::video_kbps_for_item(&info.to_estimate_item(), &opts.to_estimate_options())
+                .unwrap()
+                .0;
+        let gpu_plan = build_plan(&info, &opts).unwrap();
+        assert_eq!(
+            gpu_plan.kbps, raw,
+            "plan.kbps stays target so filename/estimate match"
+        );
+        let spec = AttemptSpec {
+            gpu: true,
+            color: ColorMode::Sdr,
+        };
+        let args = build_candidate(
+            Path::new("ffmpeg.exe"),
+            &info,
+            &opts,
+            &Accel::default(),
+            &gpu_plan,
+            spec,
+            RenderTarget {
+                cpu_threads: 8,
+                path: Path::new("out.mp4"),
+            },
+        );
+        let expected_enc_kbps = ((raw as f64 * 0.92).round() as u32).max(300).to_string() + "k";
+        let b_pos = args.iter().position(|a| a == "-b:v").unwrap();
+        assert_eq!(args[b_pos + 1], expected_enc_kbps);
     }
 
     #[test]

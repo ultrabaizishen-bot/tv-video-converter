@@ -49,21 +49,12 @@ Windows 单文件桌面应用（Rust + wry / WebView2，**内嵌固定版本 FFm
    - 启动参数 `--external-ffmpeg-dir <目录>`。
 4. 显式目录不可用时启动会报错并退出；内嵌运行时失败时才会回退到 PATH 中同一目录下成对可用的 FFmpeg。窗口显示后硬件编码器在后台试编探测（期间 GPU 按钮暂不可用，CPU 可立即使用）。
 
-### 关于个别电脑上 WebView2 白屏/空白的排查（本机实测发现）
+### 界面初始化与 WebView2 运行环境说明
 
-在本轮开发机上实测发现：系统默认 WebView2 查找路径指向了 `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\141.0.3537.71`（Edge 141 组件目录），启动后出现调试目标 `url` 为空、页面不导航或窗口关闭异常；而系统自带的 `C:\Windows\System32\Microsoft-Edge-WebView` 是正常的 **WebView2 154.0.4258.62**（可响应 DevTools 评估并干净关闭）。**仓库原有的 v3.0.0 在本机默认环境下也呈现同样的启动异常**，说明这是本机 WebView2 注册/安装指向问题，不是 v3.0.1 的代码回归。
-
-如果你在双击后遇到白屏或界面空白，可在正常桌面会话中任选一种方式验证：
-
-1. **双击构建输出目录里的辅助脚本** `start_with_system_webview2.cmd`（构建时自动生成，纯 ASCII，只影响本次启动的进程，不改注册表）；或
-2. 在 PowerShell 中临时指定系统 WebView2 目录启动：
-
-   ```powershell
-   $env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = 'C:\Windows\System32\Microsoft-Edge-WebView'
-   Start-Process -FilePath .\dist\TVVideoPro.exe
-   ```
-
-更彻底的处理是从微软官方安装/修复最新 **WebView2 Evergreen Runtime**，并检查系统 `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 等环境变量或策略是否把程序强制导向了旧版 Edge 目录。正常配置 WebView2 的机器直接双击 `TVVideoPro.exe` 即可，不需要任何辅助脚本。
+- 页面通过 wry `NavigateToString` 加载（URL 为 `about:blank`），Chromium 默认禁止该来源访问 `localStorage`（抛 `SecurityError`）。前端所有偏好读写均使用安全包装（失败仅不记忆偏好），初始化流程整体受 `try/catch` 保护，不会再因存储受限导致预设按钮空白或硬件检测提示卡死。
+- **请直接双击 `TVVideoPro.exe` 启动**，默认使用系统注册的 WebView2 Evergreen Runtime 即可。构建脚本不再附带强制指定运行时目录的辅助 `.cmd`。
+- **不要把 `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 指向 `C:\Windows\System32\Microsoft-Edge-WebView`**：该目录是 Edge 浏览器内部组件目录而非完整独立 WebView2 Runtime，本机实测指向它会触发 `WebView2 初始化失败：HRESULT(0x80070002) 系统找不到指定的文件`。
+- 若在正常电脑上双击仍出现 WebView2 初始化报错弹窗（如 `0x80070002` 或其他 HRESULT），说明系统 WebView2 注册或安装本身损坏：请从微软官方下载安装/修复最新 **WebView2 Evergreen Runtime**（https://developer.microsoft.com/microsoft-edge/webview2/ ），或清理指向无效目录的 `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 环境变量后重试。
 
 ## 构建
 
@@ -135,7 +126,17 @@ node tests/estimator.test.mjs
 python scripts/check_osv.py
 ```
 
-覆盖内容：前后端共享估算向量、文件名校验、Level 宏块表、运行时并发原子安装与损坏恢复、恶意 zip 路径拒绝；假 FFmpeg 进程测试同名并发、双 start 拒绝、运行/探测取消与 PID 退出、排队改名、回退分类与坏输出硬校验；真实内嵌 FFmpeg 端到端测试覆盖 HDR `src`、合并缩放、无 Vulkan 软件回退、旋转、4K Level 与源文件哈希不变。
+覆盖内容：前后端共享估算向量、文件名校验、Level 宏块表、GPU 固定码率 `k` 单位后缀、测速参数清理、运行时并发原子安装与损坏恢复、恶意 zip 路径拒绝；假 FFmpeg 进程测试同名并发、双 start 拒绝、运行/探测取消与 PID 退出、排队改名、回退分类与坏输出硬校验；真实内嵌 FFmpeg 端到端测试覆盖 HDR `src`、合并缩放、无 Vulkan 软件回退、旋转、4K Level 与源文件哈希不变。
+
+另提供默认跳过的真实大样本全场景验收矩阵（不写源目录、自动清理测试临时输出、核对源文件前后 SHA-256 不变）：
+
+```powershell
+$env:TVV_TEST_4K_FILE = 'C:\path\to\your-4k-sample.mp4'
+cargo test --locked --test real_sample_matrix -- --ignored --nocapture --test-threads=1
+[Environment]::SetEnvironmentVariable('TVV_TEST_4K_FILE', $null, 'Process')
+```
+
+该矩阵包含 GPU/CPU 并发测速、`estimate` 路径探测、GPU 固定 8 Mbps 码率实测、3 任务 2 并发下排队改名、长任务中途取消零残片，以及 **29.7 分钟整片目标容量（如 200 MB）转码**；其中全长用例在本机约需十余分钟，超时预算为 1500 秒。
 
 本地 `.github/workflows/` 提供 `ci.yml` 与 `release.yml`（Action 引用固定 commit SHA；发布标签必须与 `Cargo.toml` 版本一致）。**在本轮本地候选阶段，这些文件尚未推送到 GitHub。**
 

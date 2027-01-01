@@ -110,15 +110,11 @@ if (-not $sourceFiles) {
     Write-Warning 'Corresponding-Source archive is not bundled. Verify GPLv3 source obligations and legal review before public distribution.'
 }
 
-# Optional helper for machines whose WebView2 registration points to a broken runtime folder.
-$helperLines = @(
-    '@echo off',
-    'setlocal',
-    'if "%WEBVIEW2_DIR%"=="" set "WEBVIEW2_DIR=C:\Windows\System32\Microsoft-Edge-WebView"',
-    'set "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=%WEBVIEW2_DIR%"',
-    'start "" "%~dp0TVVideoPro.exe"'
-)
-$helperLines | Set-Content -Encoding ASCII (Join-Path $outFull 'start_with_system_webview2.cmd')
+# Remove legacy helper from older candidate builds: forcing System32\Microsoft-Edge-WebView causes 0x80070002.
+$legacyHelper = Join-Path $outFull 'start_with_system_webview2.cmd'
+if (Test-Path -LiteralPath $legacyHelper -PathType Leaf) {
+    Remove-Item -LiteralPath $legacyHelper -Force
+}
 
 $hashLines = @()
 Get-ChildItem -LiteralPath $outFull -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
@@ -127,7 +123,7 @@ Get-ChildItem -LiteralPath $outFull -File | Where-Object { $_.Name -ne 'SHA256SU
 }
 $hashPath = Join-Path $outFull 'SHA256SUMS.txt'
 $hashText = (($hashLines -join "`n") + "`n")
-[System.IO.File]::WriteAllText($hashPath, $hashText, (New-Object System.Text.ASCIIEncoding($false)))
+[System.IO.File]::WriteAllText($hashPath, $hashText, [System.Text.Encoding]::ASCII)
 
 $sizeMb = [math]::Round((Get-Item -LiteralPath $destExe).Length / 1MB, 2)
 Write-Host "Build complete: $destExe ($sizeMb MB)"
