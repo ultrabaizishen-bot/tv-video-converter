@@ -2,6 +2,7 @@
 *.mp4
 *.log
 *.png
+!docs/images/*.png
 encode-*.ps1
 run-real.ps1
 build/
