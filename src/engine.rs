@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::estimate::{self, EstimateItem, FAT32_SAFE_BYTES};
 use crate::ffmpeg::{self, Accel, ColorMode, FailureKind, MediaInfo, MediaPlan, Opts};
@@ -19,6 +19,12 @@ static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 static WRITE_TEST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_LOGS: usize = 800;
 const MAX_BATCH_FILES: usize = 5000;
+/// 估算实时吞吐的滑动窗口与数据新鲜度（秒）。
+const ETA_WINDOW: Duration = Duration::from_secs(4);
+const ETA_STALE: Duration = Duration::from_secs(6);
+/// 单文件固定开销估算（秒）：ffmpeg 启动初始化 + 校验/封装/提交尾开销。
+const ETA_STARTUP_SEC: f64 = 0.45;
+const ETA_TAIL_SEC: f64 = 1.4;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct JobState {
@@ -37,6 +43,8 @@ pub struct JobState {
     pub output_path: Option<String>,
     pub custom_name: Option<String>,
     pub duration: f64,
+    pub eta_seconds: Option<f64>,
+    pub speed_x: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -48,6 +56,9 @@ pub struct EngineState {
     pub index: usize,
     pub total: usize,
     pub percent: f64,
+    pub eta_seconds: Option<f64>,
+    pub elapsed_sec: Option<f64>,
+    pub speed_x: Option<f64>,
     pub status: String,
     pub logs: Vec<String>,
     pub log_total: u64,
@@ -68,6 +79,9 @@ impl Default for EngineState {
             index: 0,
             total: 0,
             percent: 0.0,
+            eta_seconds: None,
+            elapsed_sec: None,
+            speed_x: None,
             status: "待开始".into(),
             logs: Vec::new(),
             log_total: 0,
@@ -99,6 +113,44 @@ impl BatchContext {
     }
 }
 
+#[derive(Default)]
+struct JobProgress {
+    /// 首个进度点（用于窗口不足时给出初始速率）
+    first: Option<(Instant, f64)>,
+    /// 最近窗口内的 (采样墙钟, 已输出内容秒数)
+    window: VecDeque<(Instant, f64)>,
+    rate_ema: Option<f64>,
+    last_out: f64,
+    last_wall: Option<Instant>,
+}
+
+struct ProgressMetrics {
+    batch_id: u64,
+    active: bool,
+    started_at: Instant,
+    jobs: HashMap<usize, JobProgress>,
+}
+
+impl ProgressMetrics {
+    fn start(batch_id: u64) -> Self {
+        Self {
+            batch_id,
+            active: true,
+            started_at: Instant::now(),
+            jobs: HashMap::new(),
+        }
+    }
+
+    fn inactive() -> Self {
+        Self {
+            batch_id: 0,
+            active: false,
+            started_at: Instant::now(),
+            jobs: HashMap::new(),
+        }
+    }
+}
+
 pub struct App {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
@@ -109,6 +161,8 @@ pub struct App {
     batch: Mutex<Option<Arc<BatchContext>>>,
     reservations: Mutex<Option<Arc<Mutex<ReservationTable>>>>,
     probe_cache: Mutex<HashMap<String, ProbeCacheEntry>>,
+    /// 批次进度采样与速率估计（锁顺序固定为 state -> progress）
+    progress: Mutex<ProgressMetrics>,
 }
 
 pub type Shared = Arc<App>;
@@ -135,6 +189,7 @@ impl App {
             batch: Mutex::new(None),
             reservations: Mutex::new(None),
             probe_cache: Mutex::new(HashMap::new()),
+            progress: Mutex::new(ProgressMetrics::inactive()),
         })
     }
 
@@ -167,7 +222,14 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Value {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        if st.running {
+            let now = Instant::now();
+            let metrics = self.progress.lock().unwrap();
+            if metrics.active && metrics.batch_id == st.batch_id {
+                apply_eta_to_state(&mut st, &metrics, now);
+            }
+        }
         serde_json::to_value(&*st).unwrap_or(Value::Null)
     }
 
@@ -311,7 +373,8 @@ impl App {
         }
     }
 
-    fn update_job_progress(&self, idx: usize, seconds: f64, cap: f64) {
+    fn update_job_progress(&self, batch_id: u64, idx: usize, seconds: f64, cap: f64) {
+        self.observe_progress(batch_id, idx, seconds, Instant::now());
         let mut st = self.state.lock().unwrap();
         let mut changed = false;
         if let Some(job) = st.jobs.get_mut(idx) {
@@ -326,6 +389,58 @@ impl App {
         if changed {
             recompute_progress(&mut st);
             st.revision = st.revision.wrapping_add(1);
+        }
+    }
+
+    fn observe_progress(&self, batch_id: u64, idx: usize, seconds: f64, now: Instant) {
+        let mut m = self.progress.lock().unwrap();
+        if !m.active || m.batch_id != batch_id {
+            return;
+        }
+        let jp = m.jobs.entry(idx).or_default();
+        jp.last_wall = Some(now);
+        if !seconds.is_finite() || seconds < 0.0 {
+            return;
+        }
+        if seconds <= jp.last_out + 0.001 {
+            return;
+        }
+        jp.last_out = seconds;
+        if jp.first.is_none() {
+            jp.first = Some((now, seconds));
+        }
+        jp.window.push_back((now, seconds));
+        while jp.window.len() > 24 {
+            jp.window.pop_front();
+        }
+        while jp.window.len() > 2
+            && jp
+                .window
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > ETA_WINDOW)
+        {
+            jp.window.pop_front();
+        }
+        let (t0, s0) = match jp.window.front().copied() {
+            Some((t, s)) if now.duration_since(t) >= Duration::from_millis(800) => (t, s),
+            other => {
+                if let Some((tf, sf)) = jp.first {
+                    (tf, sf)
+                } else if let Some((t, s)) = other {
+                    (t, s)
+                } else {
+                    return;
+                }
+            }
+        };
+        let dt = now.duration_since(t0).as_secs_f64();
+        let ds = seconds - s0;
+        if dt >= 0.5 && ds > 0.05 {
+            let inst = (ds / dt).clamp(0.05, 25.0);
+            jp.rate_ema = Some(match jp.rate_ema {
+                Some(prev) => prev * 0.65 + inst * 0.35,
+                None => inst,
+            });
         }
     }
 
@@ -437,6 +552,30 @@ impl App {
             st.status = "全部完成".into();
         }
         recompute_progress(&mut st);
+        let now = Instant::now();
+        {
+            let mut m = self.progress.lock().unwrap();
+            if m.active && m.batch_id == batch_id {
+                let elapsed = now.duration_since(m.started_at).as_secs_f64().max(0.0);
+                let mut processed = 0.0_f64;
+                for job in &st.jobs {
+                    if job.state == "done" {
+                        processed += job.duration.max(0.0);
+                    } else if let Some(jp) = m.jobs.get(&job.index) {
+                        processed += jp.last_out.min(job.duration.max(0.0));
+                    }
+                }
+                st.elapsed_sec = Some(round1(elapsed));
+                if elapsed >= 0.3 {
+                    st.speed_x = Some(round2(processed / elapsed));
+                }
+                st.eta_seconds = None;
+                for job in &mut st.jobs {
+                    job.eta_seconds = None;
+                }
+                m.active = false;
+            }
+        }
         st.revision = st.revision.wrapping_add(1);
         drop(st);
 
@@ -470,6 +609,165 @@ fn terminal_count(st: &EngineState) -> usize {
         .iter()
         .filter(|j| matches!(j.state.as_str(), "done" | "failed" | "stopped"))
         .count()
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// 根据当前状态与实测进度速率计算实时 ETA 与总速度：
+/// - 运行中任务使用自身 4 秒滑动窗口的平滑速率；排队任务使用当前平均速率；
+/// - 按实际并发数做 LPT 调度模拟，支持多文件并发/排队批次；
+/// - 探测阶段、取消中或尚无可用速率样本时返回 None，避免给出虚假剩余时间。
+fn apply_eta_to_state(st: &mut EngineState, metrics: &ProgressMetrics, now: Instant) {
+    if !metrics.active || metrics.batch_id != st.batch_id {
+        return;
+    }
+    let elapsed = now
+        .duration_since(metrics.started_at)
+        .as_secs_f64()
+        .max(0.0);
+    st.elapsed_sec = Some(round1(elapsed));
+
+    let mut processed = 0.0_f64;
+    for job in &mut st.jobs {
+        processed += match job.state.as_str() {
+            "done" => job.duration.max(0.0),
+            _ => job.duration.max(0.0) * (job.percent / 100.0),
+        };
+        job.eta_seconds = None;
+        job.speed_x = None;
+    }
+    st.speed_x = if elapsed >= 0.3 {
+        Some(round2(processed / elapsed))
+    } else {
+        None
+    };
+
+    if st.cancel || st.phase == "canceling" {
+        st.eta_seconds = None;
+        return;
+    }
+    let has_pending = st
+        .jobs
+        .iter()
+        .any(|j| matches!(j.state.as_str(), "probing" | "queued" | "running"));
+    if !has_pending || st.phase == "probing" {
+        st.eta_seconds = None;
+        return;
+    }
+    if st
+        .jobs
+        .iter()
+        .any(|j| matches!(j.state.as_str(), "probing" | "queued" | "running") && j.duration <= 0.0)
+    {
+        st.eta_seconds = None;
+        return;
+    }
+
+    struct Pending {
+        idx: usize,
+        rem: f64,
+        rate: Option<f64>,
+        is_running: bool,
+    }
+    let mut pending = Vec::new();
+    let mut rate_sum = 0.0_f64;
+    let mut rate_count = 0usize;
+    for (i, job) in st.jobs.iter_mut().enumerate() {
+        match job.state.as_str() {
+            "running" => {
+                let jp = metrics.jobs.get(&i);
+                let fresh = jp
+                    .and_then(|p| p.last_wall)
+                    .is_some_and(|w| now.duration_since(w) <= ETA_STALE);
+                let rate = if fresh {
+                    jp.and_then(|p| {
+                        let ema = p.rate_ema?;
+                        let (t0, s0) = p.first?;
+                        let elapsed_j = now.duration_since(t0).as_secs_f64();
+                        if elapsed_j >= 2.0 && p.last_out > s0 + 0.5 {
+                            // 短窗口跟踪内容复杂度变化，累计均值抑制短时抖动。
+                            let cum = ((p.last_out - s0) / elapsed_j).clamp(0.05, 25.0);
+                            Some((ema * 0.5 + cum * 0.5).clamp(0.05, 25.0))
+                        } else {
+                            Some(ema)
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(r) = rate {
+                    rate_sum += r;
+                    rate_count += 1;
+                    job.speed_x = Some(round2(r));
+                }
+                let out = jp
+                    .map(|p| p.last_out)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, job.duration.max(0.0));
+                // 按当前速率外推到当前墙钟时刻的已处理内容，使两次进度回调之间 ETA 也连续变化。
+                let age = jp
+                    .and_then(|p| p.last_wall)
+                    .map(|w| {
+                        now.saturating_duration_since(w)
+                            .as_secs_f64()
+                            .clamp(0.0, 2.0)
+                    })
+                    .unwrap_or(0.0);
+                let projected_out = (out + rate.unwrap_or(0.0) * age).min(job.duration.max(0.0));
+                pending.push(Pending {
+                    idx: i,
+                    rem: (job.duration - projected_out).max(0.0),
+                    rate,
+                    is_running: true,
+                });
+            }
+            "queued" => pending.push(Pending {
+                idx: i,
+                rem: job.duration.max(0.0),
+                rate: None,
+                is_running: false,
+            }),
+            _ => {}
+        }
+    }
+    if pending.is_empty() || rate_count == 0 {
+        st.eta_seconds = None;
+        return;
+    }
+    let avg_rate = rate_sum / rate_count as f64;
+    let workers = st.parallel.max(1) as usize;
+    let mut worker_free = vec![0.0_f64; workers];
+    pending.sort_by(|a, b| {
+        b.rem
+            .partial_cmp(&a.rem)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut job_etas: HashMap<usize, f64> = HashMap::new();
+    for p in &pending {
+        let rate = p.rate.unwrap_or(avg_rate).max(0.05);
+        let w = worker_free
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let startup = if p.is_running { 0.0 } else { ETA_STARTUP_SEC };
+        worker_free[w] += startup + p.rem / rate + ETA_TAIL_SEC;
+        job_etas.insert(p.idx, worker_free[w]);
+    }
+    let batch_eta = worker_free.iter().copied().fold(0.0_f64, f64::max).max(0.0);
+    st.eta_seconds = Some(round1(batch_eta));
+    for (i, job) in st.jobs.iter_mut().enumerate() {
+        if let Some(eta) = job_etas.get(&i) {
+            job.eta_seconds = Some(round1(*eta));
+        }
+    }
 }
 
 fn recompute_progress(st: &mut EngineState) {
@@ -887,6 +1185,8 @@ fn start_inner(app: &Shared, payload: &Value) -> Result<Value, String> {
                 output_path: Some(target.to_string_lossy().into_owned()),
                 custom_name: input.custom_stem.clone(),
                 duration: 0.0,
+                eta_seconds: None,
+                speed_x: None,
             }
         })
         .collect();
@@ -906,6 +1206,9 @@ fn start_inner(app: &Shared, payload: &Value) -> Result<Value, String> {
             index: 0,
             total: jobs.len(),
             percent: 0.0,
+            eta_seconds: None,
+            elapsed_sec: None,
+            speed_x: None,
             status: "正在检查输入文件…".into(),
             logs: Vec::new(),
             log_total: 0,
@@ -915,6 +1218,7 @@ fn start_inner(app: &Shared, payload: &Value) -> Result<Value, String> {
             parallel_auto: opts.parallel_auto,
             revision: 1,
         };
+        *app.progress.lock().unwrap() = ProgressMetrics::start(batch_id);
         *app.reservations.lock().unwrap() = None;
         *batch_slot = Some(batch.clone());
     }
@@ -1466,10 +1770,11 @@ fn run_job(
 
         let encode_cap = if use_local { 90.0 } else { 99.0 };
         let progress_app = app.clone();
+        let batch_id = batch.id;
         let duration = info.duration;
         let on_stdout: LineCallback = Arc::new(move |line: &str| {
             if let Some(sec) = ffmpeg::parse_out_time(line) {
-                progress_app.update_job_progress(idx, sec, encode_cap);
+                progress_app.update_job_progress(batch_id, idx, sec, encode_cap);
             }
         });
         let _ = duration;
@@ -1856,6 +2161,50 @@ fn null_bench_args(full_cmd: &[String], sample_sec: f64) -> Vec<String> {
     out
 }
 
+#[derive(Default)]
+struct RateProbe {
+    samples: Vec<(Instant, f64)>,
+}
+
+impl RateProbe {
+    fn observe(&mut self, sec: f64, now: Instant) {
+        if !sec.is_finite() || sec < 0.0 {
+            return;
+        }
+        if let Some(&(_, last_sec)) = self.samples.last() {
+            if sec <= last_sec {
+                return;
+            }
+        }
+        self.samples.push((now, sec));
+        if self.samples.len() > 64 {
+            self.samples.remove(0);
+        }
+    }
+
+    /// 返回持续实时倍速（输出内容秒 / 墙钟秒）。
+    /// 丢弃开头约 1 秒（进程启动与编码器预热），只用其后的进度斜率，避免短片段测速被启动开销明显拉低。
+    fn sustained_x(&self) -> Option<f64> {
+        let &(t_first, _) = self.samples.first()?;
+        let &(t_last, s_last) = self.samples.last()?;
+        let start_idx = self
+            .samples
+            .iter()
+            .position(|(t, _)| t.duration_since(t_first) >= Duration::from_secs(1))?;
+        if self.samples.len() - start_idx < 2 {
+            return None;
+        }
+        let (t0, s0) = self.samples[start_idx];
+        let dt = t_last.duration_since(t0).as_secs_f64();
+        let ds = s_last - s0;
+        if dt >= 0.4 && ds > 0.1 {
+            Some((ds / dt).clamp(0.05, 20.0))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
     let Some(first_path) = payload["path"].as_str() else {
         return json!({"ok": false, "error": "缺少用于测速的样本文件"});
@@ -1884,6 +2233,7 @@ pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
     for n in candidates {
         let started = std::time::Instant::now();
         let mut threads = Vec::new();
+        let mut probes: Vec<Arc<Mutex<RateProbe>>> = Vec::new();
         for _ in 0..n {
             let threads_per = (accel_now.cpu_logical / n).max(2);
             let mut opts_n = opts.clone();
@@ -1903,16 +2253,25 @@ pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
             );
             let args = null_bench_args(&cmd, sample_sec);
             let ffmpeg_exe = app.ffmpeg.clone();
+            let probe = Arc::new(Mutex::new(RateProbe::default()));
+            let probe_cb = probe.clone();
+            let on_stdout: LineCallback = Arc::new(move |line: &str| {
+                if let Some(sec) = ffmpeg::parse_out_time(line) {
+                    probe_cb.lock().unwrap().observe(sec, Instant::now());
+                }
+            });
             threads.push(std::thread::spawn(move || {
                 run_process(
                     &ffmpeg_exe,
                     &args,
                     ProcessConfig {
                         timeout: Duration::from_secs(90),
+                        on_stdout_line: Some(on_stdout),
                         ..Default::default()
                     },
                 )
             }));
+            probes.push(probe);
         }
         let ok = threads.into_iter().all(|h| {
             h.join()
@@ -1921,8 +2280,17 @@ pub fn recommend_parallel(app: &Shared, payload: &Value) -> Value {
                 .is_some_and(|o| o.success())
         });
         if ok {
-            let elapsed = started.elapsed().as_secs_f64();
-            results.push((n, (n as f64 * sample_sec) / elapsed.max(0.001)));
+            // 用 ffmpeg 进度时间戳的首末差值计算持续吞吐，剔除进程启动/初始化开销。
+            let sustained: Vec<f64> = probes
+                .iter()
+                .filter_map(|p| p.lock().unwrap().sustained_x())
+                .collect();
+            let speed_x = if sustained.len() == n {
+                sustained.iter().sum()
+            } else {
+                (n as f64 * sample_sec) / started.elapsed().as_secs_f64().max(0.001)
+            };
+            results.push((n, speed_x));
         }
     }
     match choose_best_parallel(&results) {
@@ -1968,6 +2336,168 @@ mod tests {
         let results = [(1, 50.0), (2, 98.0), (3, 99.0)];
         assert_eq!(choose_best_parallel(&results), Some(2));
         assert_eq!(choose_best_parallel(&[]), None);
+    }
+
+    fn mk_job(i: usize, state: &str, percent: f64, duration: f64) -> JobState {
+        JobState {
+            index: i,
+            file_id: format!("f{i}"),
+            name: format!("out{i}.mp4"),
+            source_name: format!("in{i}.mp4"),
+            percent,
+            state: state.into(),
+            stage: String::new(),
+            encoder: None,
+            fallback: false,
+            color_fallback: false,
+            error: None,
+            output_path: None,
+            custom_name: None,
+            duration,
+            eta_seconds: None,
+            speed_x: None,
+        }
+    }
+
+    fn mk_metrics(
+        now: Instant,
+        elapsed_sec: u64,
+        entries: Vec<(usize, f64, Option<f64>, bool)>,
+    ) -> ProgressMetrics {
+        let mut jobs = HashMap::new();
+        for (idx, out, rate, fresh) in entries {
+            // 让首点到当前点的累计速率与给定 EMA 速率一致，避免合成数据内部矛盾。
+            let start_out = rate
+                .map(|r| (out - r * elapsed_sec as f64).max(0.0))
+                .unwrap_or(0.0);
+            jobs.insert(
+                idx,
+                JobProgress {
+                    first: Some((now - Duration::from_secs(elapsed_sec), start_out)),
+                    window: VecDeque::new(),
+                    rate_ema: rate,
+                    last_out: out,
+                    last_wall: fresh.then_some(now),
+                },
+            );
+        }
+        ProgressMetrics {
+            batch_id: 1,
+            active: true,
+            started_at: now - Duration::from_secs(elapsed_sec),
+            jobs,
+        }
+    }
+
+    #[test]
+    fn eta_single_running_job_and_speed() {
+        let now = Instant::now();
+        let mut st = EngineState {
+            running: true,
+            phase: "running".into(),
+            batch_id: 1,
+            total: 1,
+            parallel: 1,
+            jobs: vec![mk_job(0, "running", 20.0, 100.0)],
+            ..Default::default()
+        };
+        let m = mk_metrics(now, 10, vec![(0, 20.0, Some(2.0), true)]);
+        apply_eta_to_state(&mut st, &m, now);
+        assert_eq!(st.elapsed_sec, Some(10.0));
+        assert!(
+            (st.eta_seconds.unwrap() - 41.4).abs() < 0.05,
+            "{:?}",
+            st.eta_seconds
+        );
+        assert!((st.jobs[0].eta_seconds.unwrap() - 41.4).abs() < 0.05);
+        assert_eq!(st.jobs[0].speed_x, Some(2.0));
+        assert_eq!(st.speed_x, Some(2.0));
+    }
+
+    #[test]
+    fn eta_parallel_running_jobs_takes_worker_max() {
+        let now = Instant::now();
+        let mut st = EngineState {
+            running: true,
+            phase: "running".into(),
+            batch_id: 1,
+            total: 2,
+            parallel: 2,
+            jobs: vec![
+                mk_job(0, "running", 40.0, 100.0),
+                mk_job(1, "running", 80.0, 100.0),
+            ],
+            ..Default::default()
+        };
+        let m = mk_metrics(
+            now,
+            10,
+            vec![(0, 40.0, Some(1.0), true), (1, 80.0, Some(2.0), true)],
+        );
+        apply_eta_to_state(&mut st, &m, now);
+        assert!(
+            (st.eta_seconds.unwrap() - 61.4).abs() < 0.05,
+            "{:?}",
+            st.eta_seconds
+        );
+        assert!(st.jobs[0].eta_seconds.unwrap() > st.jobs[1].eta_seconds.unwrap());
+        assert_eq!(st.speed_x, Some(12.0));
+    }
+
+    #[test]
+    fn eta_simulates_queued_jobs_and_rejects_unknown() {
+        let now = Instant::now();
+        let mut st = EngineState {
+            running: true,
+            phase: "running".into(),
+            batch_id: 1,
+            total: 3,
+            parallel: 2,
+            jobs: vec![
+                mk_job(0, "running", 40.0, 100.0),
+                mk_job(1, "queued", 0.0, 50.0),
+                mk_job(2, "queued", 0.0, 50.0),
+            ],
+            ..Default::default()
+        };
+        let m = mk_metrics(now, 10, vec![(0, 40.0, Some(2.0), true)]);
+        apply_eta_to_state(&mut st, &m, now);
+        assert!(
+            (st.eta_seconds.unwrap() - 53.7).abs() < 0.15,
+            "{:?}",
+            st.eta_seconds
+        );
+        assert!(st.jobs[1].eta_seconds.is_some());
+        assert!(st.jobs[2].eta_seconds.is_some());
+
+        // 取消中 / 速率过期 / 仍在探测都应明确返回 None，而不是给错误数值。
+        st.cancel = true;
+        apply_eta_to_state(&mut st, &m, now);
+        assert!(st.eta_seconds.is_none());
+        st.cancel = false;
+        let stale = mk_metrics(now, 10, vec![(0, 40.0, Some(2.0), false)]);
+        apply_eta_to_state(&mut st, &stale, now);
+        assert!(st.eta_seconds.is_none());
+        st.phase = "probing".into();
+        apply_eta_to_state(&mut st, &m, now);
+        assert!(st.eta_seconds.is_none());
+    }
+
+    #[test]
+    fn rate_probe_uses_sustained_progress_slope() {
+        let t0 = Instant::now();
+        let mut p = RateProbe::default();
+        p.observe(0.0, t0);
+        // 前 1 秒内的慢启动样本应被丢弃（0.4s 内容 / 0.5s 墙钟）。
+        p.observe(0.4, t0 + Duration::from_millis(500));
+        p.observe(1.0, t0 + Duration::from_secs(1));
+        p.observe(3.0, t0 + Duration::from_secs(2));
+        p.observe(5.0, t0 + Duration::from_secs(3));
+        // 丢弃前 1 秒后：4 秒内容 / 2 秒墙钟 = 2.0× 持续速度。
+        assert!((p.sustained_x().unwrap() - 2.0).abs() < 0.01);
+        let mut single = RateProbe::default();
+        single.observe(0.0, t0);
+        assert!(single.sustained_x().is_none());
     }
 
     #[test]

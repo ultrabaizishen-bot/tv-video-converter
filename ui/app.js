@@ -92,6 +92,20 @@
     return m > 0 ? `${m} 分 ${String(s).padStart(2, "0")} 秒` : `${s} 秒`;
   }
 
+  function formatRemaining(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n < 1) return "不到 1 秒";
+    const total = Math.ceil(n);
+    if (total < 60) return `${total} 秒`;
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    if (m < 60) return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm ? `${h} 小时 ${rm} 分` : `${h} 小时`;
+  }
+
   function sanitizeAutoStem(text) {
     let s = String(text || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim().replace(/\.+$/, "");
     if (!s) s = "video";
@@ -427,6 +441,7 @@
 
       li.appendChild(el("span", "fileitem__enc", "")).dataset.enc = item.id;
       li.appendChild(el("span", "fileitem__state", "待开始")).dataset.state = item.id;
+      li.appendChild(el("span", "fileitem__eta", "")).dataset.eta = item.id;
       li.appendChild(el("span", "fileitem__pct progress-num", "0.0%")).dataset.pct = item.id;
 
       const removeBtn = el("button", "icon-btn", "×");
@@ -462,10 +477,17 @@
       const job = state.jobsById.get(item.id);
       const pctNode = document.querySelector(`[data-pct="${cssEscape(item.id)}"]`);
       const stNode = document.querySelector(`[data-state="${cssEscape(item.id)}"]`);
+      const etaNode = document.querySelector(`[data-eta="${cssEscape(item.id)}"]`);
       const encNode = document.querySelector(`[data-enc="${cssEscape(item.id)}"]`);
       const input = document.querySelector(`.js-name-input[data-file-id="${cssEscape(item.id)}"]`);
 
       if (pctNode) pctNode.textContent = E().formatProgress(job ? job.percent : 0) + "%";
+      if (etaNode) {
+        const etaSec = job && job.state === "running" ? Number(job.eta_seconds) : NaN;
+        etaNode.textContent = Number.isFinite(etaSec) && job.eta_seconds !== null
+          ? `剩 ${formatRemaining(etaSec)}`
+          : "";
+      }
       if (stNode) {
         stNode.textContent = job ? jobStateLabel(job.state) : (state.running ? "准备中" : "待开始");
         stNode.className = "fileitem__state file-state--" + (job ? job.state : "idle");
@@ -837,6 +859,8 @@
     state.starting = true;
     state.cancelling = false;
     setBanner("");
+    $("etaText").hidden = true;
+    $("etaText").textContent = "";
     refreshControlStates();
     $("statusText").textContent = "正在提交转码计划…";
     $("statusText").className = "status";
@@ -909,6 +933,43 @@
     loop();
   }
 
+  function updateEtaDisplay(st) {
+    const node = $("etaText");
+    if (!node) return;
+    if (st.running) {
+      if (st.phase === "canceling") {
+        node.textContent = "正在停止并清理临时文件…";
+      } else if (st.phase === "probing") {
+        node.textContent = "正在读取文件信息，随后估算剩余时间…";
+      } else {
+        const eta = st.eta_seconds === null || st.eta_seconds === undefined ? NaN : Number(st.eta_seconds);
+        const speed = st.speed_x === null || st.speed_x === undefined ? NaN : Number(st.speed_x);
+        const elapsed = st.elapsed_sec === null || st.elapsed_sec === undefined ? NaN : Number(st.elapsed_sec);
+        if (Number.isFinite(eta)) {
+          let text = `预计剩余 ${formatRemaining(eta)}`;
+          if (Number.isFinite(speed) && speed > 0) text += ` · 平均速度 ${speed.toFixed(2)}× 实时`;
+          if (Number.isFinite(elapsed) && elapsed >= 1) text += ` · 已用 ${formatRemaining(elapsed)}`;
+          node.textContent = text;
+        } else {
+          node.textContent = "正在估算剩余时间…";
+        }
+      }
+      node.hidden = false;
+      return;
+    }
+    const elapsed = st.elapsed_sec === null || st.elapsed_sec === undefined ? NaN : Number(st.elapsed_sec);
+    if (st.batch_id && Number.isFinite(elapsed) && elapsed >= 0) {
+      let text = `本批总用时 ${formatRemaining(elapsed)}`;
+      const speed = st.speed_x === null || st.speed_x === undefined ? NaN : Number(st.speed_x);
+      if (Number.isFinite(speed) && speed > 0) text += ` · 平均速度 ${speed.toFixed(2)}× 实时`;
+      node.textContent = text;
+      node.hidden = false;
+    } else {
+      node.textContent = "";
+      node.hidden = true;
+    }
+  }
+
   function applySnapshot(st) {
     if (!st || typeof st !== "object") return true;
     if (st.batch_id === state.lastBatchId && st.revision < state.lastRevision) return true;
@@ -931,6 +992,7 @@
     $("progressPct").textContent = E().formatProgress(pct) + "%";
     $("progressTrack").setAttribute("aria-valuenow", E().formatProgress(pct));
     $("progressBar").classList.toggle("progress__bar--error", !st.running && failedCount > 0);
+    updateEtaDisplay(st);
 
     if (st.running) {
       if (st.phase === "probing") {
@@ -1025,7 +1087,7 @@
         const detail = (res.results || []).map((r) => {
           const speed = Number(r.speed_x);
           return Number.isFinite(speed) && speed > 0
-            ? `并发 ${r.parallel}：${speed.toFixed(2)}× 实时`
+            ? `并发 ${r.parallel}：总吞吐 ${speed.toFixed(2)}× 实时`
             : `并发 ${r.parallel}：${Number(r.fps).toFixed(1)} fps`;
         }).join(" · ");
         $("parallelBenchHint").textContent = `${detail} → 已选择吞吐较优且更省内存的并发 ${state.parallel}`;
