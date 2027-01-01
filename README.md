@@ -2,7 +2,7 @@
 
 Windows 单文件桌面应用（Rust + wry / WebView2，**内嵌固定版本 FFmpeg**）：把 4K / HDR 等影片批量转成老款电视易播的 **H.264 8bit（yuv420p，BT.709）+ AAC-LC 立体声 48 kHz MP4**。
 
-> 当前仓库本地分支正在准备 v3.0.3；远端 GitHub 上的最新 Release 在你主动推送并发布之前不会变化。
+> 当前 `main` 与 `release/v3.0.3` 分支已推送至 GitHub，版本为 v3.0.3；GitHub Release 仍停留在 v3.0.0（尚未创建 v3.0.3 标签与 Release）。
 
 ## 核心功能
 
@@ -158,7 +158,7 @@ cargo test --locked --test real_sample_matrix -- --ignored --nocapture --test-th
 另提供真实 4K 样本 ETA 预测精度验收（单文件 120s、3 文件 2 并发含排队、目标容量 CBR 各场景，输出自动清理）：
 
 ```powershell
-$env:TVV_TEST_4K_FILE = 'C://path//to//your-4k-sample.mp4'
+$env:TVV_TEST_4K_FILE = 'C:/path/to/your-4k-sample.mp4'
 cargo test --locked --test real_sample_eta -- --ignored --nocapture --test-threads=1
 [Environment]::SetEnvironmentVariable('TVV_TEST_4K_FILE', $null, 'Process')
 ```
@@ -171,7 +171,7 @@ cargo test --locked --test real_sample_speed -- --ignored --nocapture --test-thr
 [Environment]::SetEnvironmentVariable('TVV_TEST_4K_FILE', $null, 'Process')
 ```
 
-本地 `.github/workflows/` 提供 `ci.yml` 与 `release.yml`（Action 引用固定 commit SHA；发布标签必须与 `Cargo.toml` 版本一致）。**在本轮本地候选阶段，这些文件尚未推送到 GitHub。**
+`.github/workflows/` 已随仓库推送：`ci.yml` 在推送时执行测试与自检门禁，`release.yml` 在推送与 `Cargo.toml` 版本一致的标签后执行受控发布（Action 引用固定 commit SHA）。
 
 ## 目录结构
 
